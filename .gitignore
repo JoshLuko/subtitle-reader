@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+models/
+crash.log
+session.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.pytest_cache/

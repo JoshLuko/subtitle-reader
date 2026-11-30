@@ -1,0 +1,10 @@
+PyQt5
+numpy
+opencv-python-headless
+mss
+onnxruntime
+rapidocr
+pymorphy3
+pymorphy3-dicts-ru
+# Optional (recommended on Raspberry Pi 5 / ARM Linux for ~2x faster FP16 inference):
+# MNN
