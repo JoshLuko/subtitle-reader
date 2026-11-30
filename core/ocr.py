@@ -2,8 +2,12 @@
 
 Automatically picks the fastest backend for the current platform:
   - ARM / Linux with MNN installed (e.g. Raspberry Pi 5): MNN FP16, 2 threads.
-  - Windows / x86_64: ONNX Runtime with spin-waiting disabled (0% idle burn,
-    inter_op_num_threads=1, bounded intra_op_num_threads).
+  - Windows / x86_64: ONNX Runtime with spin-waiting disabled inside RapidOCR's
+    OrtInferSession._init_sess_opts (0% idle burn, inter_op=1, intra_op<=4).
+
+DBNet thresholds are tuned for real-world semi-transparent / bright-background
+subtitles (`box_thresh=0.35`, `thresh=0.25`, `unclip_ratio=1.8`) so bright
+stage lighting does not drop half-lit subtitle words or clip first letters.
 """
 
 from __future__ import annotations
@@ -21,32 +25,28 @@ DEFAULT_MODEL_DIR = os.path.join(os.path.dirname(_HERE), "models", "ocr")
 
 
 def _quiet_onnx_spinning() -> None:
-    """Disable onnxruntime thread busy-spinning between subtitle reads."""
+    """Disable onnxruntime thread busy-spinning inside RapidOCR's OrtInferSession."""
     try:
-        import onnxruntime as ort
+        from rapidocr.inference_engine.onnxruntime import main as ort_mod
 
-        orig = ort.InferenceSession.__init__
-        if getattr(orig, "_v3_quiet", False):
+        cls = ort_mod.OrtInferSession
+        if getattr(cls, "_v3_quiet_patched", False):
             return
+        orig = cls._init_sess_opts
 
-        def _wrapped(self, *args, **kwargs):
-            opts = kwargs.get("sess_options")
-            if opts is None and len(args) >= 2:
-                opts = args[1]
-            if opts is None:
-                opts = ort.SessionOptions()
-                kwargs["sess_options"] = opts
+        def _init_sess_opts(cfg):
+            opts = orig(cfg)
             try:
                 opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
                 opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
                 opts.inter_op_num_threads = 1
-                opts.intra_op_num_threads = max(1, min(6, (os.cpu_count() or 4) // 2))
+                opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
             except Exception:  # noqa: BLE001
                 pass
-            return orig(self, *args, **kwargs)
+            return opts
 
-        _wrapped._v3_quiet = True  # type: ignore[attr-defined]
-        ort.InferenceSession.__init__ = _wrapped
+        cls._init_sess_opts = staticmethod(_init_sess_opts)
+        cls._v3_quiet_patched = True
     except Exception:  # noqa: BLE001
         pass
 
@@ -66,7 +66,7 @@ def _prefer_mnn() -> bool:
 class OcrEngine:
     """Lazy-loaded RapidOCR PP-OCRv5 eslav engine."""
 
-    def __init__(self, model_dir: str = DEFAULT_MODEL_DIR, min_score: float = 0.50):
+    def __init__(self, model_dir: str = DEFAULT_MODEL_DIR, min_score: float = 0.48):
         self.model_dir = model_dir
         self.min_score = min_score
         self._ocr = None
@@ -87,11 +87,15 @@ class OcrEngine:
         params = {
             "Global.use_cls": False,
             "Global.log_level": "error",
+            "Global.text_score": self.min_score,
             "Det.engine_type": engine_type,
             "Det.ocr_version": OCRVersion.PPOCRV5,
             "Det.model_type": ModelType.MOBILE,
             "Det.limit_type": "max",
             "Det.limit_side_len": 960,
+            "Det.thresh": 0.25,
+            "Det.box_thresh": 0.35,
+            "Det.unclip_ratio": 1.8,
             "Rec.engine_type": engine_type,
             "Rec.lang_type": LangRec.ESLAV,
             "Rec.ocr_version": OCRVersion.PPOCRV5,
@@ -99,14 +103,13 @@ class OcrEngine:
         }
         if not use_mnn:
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = max(
-                1, min(6, (os.cpu_count() or 4) // 2)
+                1, min(4, (os.cpu_count() or 4) // 2)
             )
             params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
 
         try:
             ocr = RapidOCR(params={**params, "Global.model_root_dir": self.model_dir})
         except ValueError:
-            # Older rapidocr releases store models under rapidocr's package cache dir
             ocr = RapidOCR(params=params)
 
         if use_mnn:

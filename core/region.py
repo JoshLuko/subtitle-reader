@@ -239,11 +239,17 @@ class RegionManager:
         )
 
     def height_ok(self, box_h: float) -> bool:
-        """Deterministic glyph-height sanity check once line_h is learned."""
+        """Deterministic glyph-height sanity check (auto hotspot mode only).
+
+        In manual mode the user explicitly scoped the box, so never silently
+        discard boxes based on stale cold-start heights.
+        """
+        if self.manual:
+            return box_h >= 10.0
         lh = self.learned_line_height
         if lh is None:
             return box_h >= 10.0
-        return (lh * 0.50) <= box_h <= (lh * 2.10)
+        return (lh * 0.45) <= box_h <= (lh * 2.40)
 
     # -- persistence ---------------------------------------------------------
     def _load_settings(self) -> None:

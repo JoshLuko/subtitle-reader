@@ -273,7 +273,13 @@ class PipelineWorker(QThread):
             return
 
         action, out_text, delta_base = classify_transition(
-            self._last_text, text, now - self._last_seen, min(min_conf, self._last_conf)
+            self._last_text,
+            text,
+            now - self._last_seen,
+            min_conf,
+            prev_conf=self._last_conf,
+            prev_ratio=self._last_ratio,
+            new_ratio=ratio,
         )
         if action == "same":
             self._last_seen = now
@@ -287,8 +293,8 @@ class PipelineWorker(QThread):
         self._last_conf = min_conf
         self._last_ratio = ratio
 
-        # Schedule a quick confirm pass if confidence or known-word ratio is imperfect
-        if min_conf < self.CONFIRM_CONF_THR or ratio < 0.85:
+        # Skip redundant confirm retry when every word is already a clean dictionary hit
+        if (ratio < 1.0 and ratio < 0.90) or (ratio < 1.0 and min_conf < self.CONFIRM_CONF_THR) or min_conf < 0.75:
             self._pending_confirm_at = now + self.CONFIRM_DELAY_S
 
         mode_str = (

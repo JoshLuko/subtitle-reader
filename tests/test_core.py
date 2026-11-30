@@ -67,6 +67,13 @@ def test_deterministic_rules():
     assert "Telegram" in mixed and "Explorer" in mixed, f"Got: {mixed}"
     josh = clean_line("Меня зовут Josh")
     assert josh == "Меня зовут Josh", f"Got: {josh}"
+    # Out-of-vocab English proper noun stays English (zero collateral damage)
+    assert "Substack" in clean_line("Я читаю Substack")
+    # Real standup regressions: all-twin Russian word, math symbol, glued lead/trail, case/punct
+    assert clean_line("небольшое её nricytctbie.") == "небольшое её присутствие."
+    assert clean_line(">> \u2203то") == ">> Это"
+    assert clean_line("Язакину всюжизнь такэто возрастдля") == "Я закину всю жизнь так это возраст для"
+    assert clean_line("ТаМ , ,эТо *знь тусовки. S") == "Там, это знь тусовки."
     # Glued preposition splitting
     assert clean_line("вдоме незнаю") == "в доме не знаю"
     # Split-word fusing
@@ -98,7 +105,34 @@ def test_dedup_and_scroll():
         0.95,
     )
     assert act == "scroll" and out == "Третья новая строка", f"Got: {(act, out)}"
-    print("  [OK] dedup & rolling scroll overlap")
+
+    # Standup dedup regressions: short subset, multi-word subset, fade-out ghost, superset recovery
+    assert classify_transition("Там ВЫ", "ВЫ", 0.4, 0.91, prev_conf=0.65)[0] == "same"
+    assert (
+        classify_transition("они и вообще мы жили в\nменя", "они вообще\nменя", 1.0, 0.99, prev_conf=0.88)[0]
+        == "same"
+    )
+    assert (
+        classify_transition(
+            "Ты должен всё время чувствовать\nнебольшое её присутствие.",
+            "Ты должен время чувствовать\nнебольшое её присутствие.",
+            1.2,
+            0.65,
+            prev_conf=0.96,
+            prev_ratio=1.0,
+            new_ratio=0.86,
+        )[0]
+        == "same"
+    )
+    act, out, _ = classify_transition(
+        "меня Мама\nне знаю, где проходили такие тусовки.",
+        "меня мама банкир, отец шахтёр. И я даже\nне знаю, где проходили такие тусовки.",
+        1.6,
+        0.75,
+        prev_conf=0.86,
+    )
+    assert act == "replace" and "шахтёр" in out, f"Got: {(act, out)}"
+    print("  [OK] dedup, fade-out ghost guard, superset recovery & scroll overlap")
 
 
 def test_hotspot_and_manual_controls():
@@ -161,6 +195,13 @@ def test_change_gate_and_static():
     v2 = gate.evaluate(img1, now=2.1)
     assert not v2.should_ocr and v2.reason == "held"
 
+    # Moving stage background in empty side margins does NOT trigger false OCR (Reference Recall)
+    img_bg = img1.copy()
+    for x in range(10, 80, 12):
+        img_bg[20:100, x : x + 6, :3] = 200
+    v_bg = gate.evaluate(img_bg, now=2.15)
+    assert not v_bg.should_ocr and v_bg.reason == "held", f"Background motion fired gate: {v_bg.reason}"
+
     # Different text -> fires immediately
     img2 = np.zeros((120, 800, 4), dtype=np.uint8)
     for x in range(140, 720, 32):
@@ -178,15 +219,20 @@ def test_change_gate_and_static():
     trig1, _ = guard_has_new_text(g_text, mask0)
     assert trig1
 
-    # Static logo suppressor (>8s locks, confident different subtitle unlocks)
+    # Static logo suppressor (>8s locks, differing text at score>=0.65 unlocks; real Russian sentences never lock)
     sf = StaticFilter()
     logo = OcrBox(10, 10, 120, 40, "CHANNEL1", 0.92)
     kept, locks = sf.filter([logo], 0, 0, now=0.0)
     assert len(kept) == 1 and not locks
     kept, locks = sf.filter([logo], 0, 0, now=8.5)
     assert len(kept) == 0 and len(locks) == 1
-    sub = OcrBox(12, 12, 118, 38, "Настоящий текст", 0.95)
+    sub = OcrBox(12, 12, 118, 38, "Настоящий текст", 0.70)
     kept, locks = sf.filter([sub], 0, 0, now=9.0)
+    assert len(kept) == 1 and len(locks) == 0
+    # Paused multi-word Russian sentence stays >10s without ever locking!
+    paused = OcrBox(100, 20, 600, 60, "Это настоящий русский текст на экране", 0.95)
+    sf.filter([paused], 0, 0, now=10.0)
+    kept, locks = sf.filter([paused], 0, 0, now=22.0)
     assert len(kept) == 1 and len(locks) == 0
     print(f"  [OK] change gate ({gate_ms:.2f}ms/frame) & static filter")
 

@@ -1,24 +1,30 @@
 """Static logo, watermark, and channel-badge suppressor.
 
-Text remaining in the same spot for >STATIC_S seconds gets locked out so it
-never spams the transcript or dictionary. Locks release automatically if the
-spot goes empty for LOCK_RELEASE_S, or immediately if high-confidence different
-subtitle text occupies that spot.
+Text remaining in the exact same spot with the exact same content for >STATIC_S
+seconds gets locked out so watermarks never spam the transcript.
+
+Key invariants (learned from real standup footage):
+  - Never lock multi-word Russian sentences (>=3 known Russian words): a paused
+    subtitle or long on-screen footnote is not a channel watermark.
+  - Only refresh a lock's timer when the box actually matches the locked logo
+    text. Different text at score >= 0.65 (or 2 consecutive differing reads at
+    any score) immediately releases the lock so it can never eat subtitles.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .rules import edit_distance, fold_twins, line_key
+from .rules import edit_distance, fold_twins, is_known_russian, line_key
 
 
 STATIC_S = 8.0
 STATIC_PX = 12.0
 STATIC_SIMILAR = 0.22
 LOCK_INSIDE = 0.65
-LOCK_RELEASE_S = 5.0
+LOCK_RELEASE_S = 4.0
 TRACK_GRACE_S = 1.5
+UNLOCK_SCORE = 0.65
 
 
 @dataclass
@@ -66,6 +72,16 @@ class _Lock:
     y1: float
     key: str
     last_occupied: float
+    diff_strikes: int = 0
+
+
+def _looks_like_real_subtitle(text: str) -> bool:
+    """True when text is clearly a multi-word Russian sentence (never lock as a logo)."""
+    words = [w for w in text.split() if len(w) >= 2 and any(c.isalpha() for c in w)]
+    if len(words) < 3:
+        return False
+    known = sum(1 for w in words if is_known_russian(w.strip(".,!?:;\"'«»()-—")))
+    return known >= 3
 
 
 class StaticFilter:
@@ -109,12 +125,24 @@ class StaticFilter:
                 None,
             )
             if lock is not None:
-                cap = max(2, len(lock.key) // 2)
-                if box.score >= 0.90 and fk and edit_distance(fk, lock.key, cap) > cap:
-                    self._locks.remove(lock)
+                cap = max(2, int(0.35 * max(len(lock.key), len(fk))))
+                differs = bool(fk) and (fk != lock.key) and (edit_distance(fk, lock.key, cap) > cap)
+                if differs:
+                    lock.diff_strikes += 1
+                    if box.score >= UNLOCK_SCORE or lock.diff_strikes >= 2 or _looks_like_real_subtitle(box.text):
+                        self._locks.remove(lock)
+                    else:
+                        # Do NOT refresh last_occupied when differing text is present
+                        continue
                 else:
+                    lock.diff_strikes = 0
                     lock.last_occupied = now
                     continue
+
+            # Never track multi-word Russian sentences as static logos (e.g. paused video)
+            if _looks_like_real_subtitle(box.text):
+                kept.append(box)
+                continue
 
             matched_idx = None
             for i, tr in enumerate(self._tracks):

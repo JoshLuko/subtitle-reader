@@ -1,7 +1,14 @@
-"""Sub-millisecond change gate with single-pass grayscale + edge analysis.
+"""Sub-millisecond change gate using Reference Recall (immune to moving video).
 
-Prevents burning CPU on unchanged subtitles or empty frames, so when a new
-subtitle reveals on screen there is zero in-flight backlog delaying OCR.
+Why Reference Recall (`|ref & cur| / |ref|`) instead of symmetric IoU:
+  - When a person or camera moves across the empty stage behind a still subtitle,
+    symmetric IoU's union (`|ref | cur|`) blows up and triggers wasted OCR passes.
+  - Reference Recall only asks whether the previous subtitle's edges are still
+    in place, so background motion anywhere outside the letters has zero effect
+    on the score—regardless of box width or subtitle alignment—while a changed
+    or departed subtitle still drops recall immediately.
+  - Rightward growth (`right_edge_col`) still catches rolling captions that keep
+    existing letters while appending new words.
 """
 
 from __future__ import annotations
@@ -34,7 +41,6 @@ def edge_features(frame: np.ndarray) -> tuple[float, np.ndarray]:
     if h < 8 or w < 8:
         return 0.0, np.zeros((1, 1), dtype=bool)
 
-    # Stride-subsample very tall regions before INTER_AREA resize
     if h > _WORK_HEIGHT * 3:
         step = max(1, h // (_WORK_HEIGHT * 2))
         g = g[::step, ::step]
@@ -58,8 +64,7 @@ def edge_features(frame: np.ndarray) -> tuple[float, np.ndarray]:
     return presence, dilated
 
 
-def edge_iou(a: np.ndarray, b: np.ndarray) -> float:
-    """IoU of two dilated edge masks restricted to rows with ink."""
+def _align_shape(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     if a.shape != b.shape:
         b = (
             cv2.resize(
@@ -69,15 +74,31 @@ def edge_iou(a: np.ndarray, b: np.ndarray) -> float:
             )
             > 0
         )
-    row = np.maximum(a.sum(axis=1), b.sum(axis=1)).astype(np.float32)
-    peak = float(row.max())
-    if peak > 0:
-        med = float(np.median(row))
-        mad = float(np.median(np.abs(row - med))) or 1.0
-        keep = row >= max(med + 2.0 * mad, peak * 0.25)
-        if int(keep.sum()) >= 2:
-            a, b = a[keep], b[keep]
+    return a, b
 
+
+def edge_recall(ref: np.ndarray, cur: np.ndarray) -> float:
+    """Fraction of reference subtitle edges still present in `cur` (background-motion immune)."""
+    ref, cur = _align_shape(ref, cur)
+    ref_rows = ref.sum(axis=1).astype(np.float32)
+    peak = float(ref_rows.max())
+    if peak > 0:
+        med = float(np.median(ref_rows))
+        mad = float(np.median(np.abs(ref_rows - med))) or 1.0
+        keep = ref_rows >= max(med + 2.0 * mad, peak * 0.25)
+        if int(keep.sum()) >= 2:
+            ref, cur = ref[keep], cur[keep]
+
+    denom = float(np.count_nonzero(ref))
+    if denom < 1.0:
+        return 1.0 if np.count_nonzero(cur) < 1.0 else 0.0
+    inter = float(np.count_nonzero(ref & cur))
+    return inter / denom
+
+
+def edge_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """Symmetric IoU of two dilated edge masks (used for guard strip burst check)."""
+    a, b = _align_shape(a, b)
     inter = float(np.count_nonzero(a & b))
     union = float(np.count_nonzero(a | b))
     if union < 1.0:
@@ -118,17 +139,6 @@ def guard_has_new_text(
     return sim < 0.78, mask
 
 
-def auto_polarity_bgr(bgr: np.ndarray) -> np.ndarray:
-    """Invert dark-background light-text crops only if contrast is poor.
-
-    PP-OCRv5 mobile handles normal light-on-dark and dark-on-light subtitles well
-    without forced inversion; this helper provides a gentle contrast boost when
-    a bright scene washes out subtitles, and exposes an alternate polarity pass
-    for low-confidence retries.
-    """
-    return bgr
-
-
 @dataclass
 class GateVerdict:
     should_ocr: bool
@@ -139,17 +149,17 @@ class GateVerdict:
 
 
 class ChangeGate:
-    """Cheap temporal gate: fires OCR immediately on real visual change."""
+    """Cheap temporal gate: fires OCR immediately on real subtitle change."""
 
     def __init__(
         self,
         presence_threshold: float = 0.14,
-        hold_similarity: float = 0.82,
-        growth_cols: int = 7,
+        hold_recall: float = 0.78,
+        growth_cols: int = 8,
         max_hold_s: float = 3.5,
     ):
         self.presence_threshold = presence_threshold
-        self.hold_similarity = hold_similarity
+        self.hold_recall = hold_recall
         self.growth_cols = growth_cols
         self.max_hold_s = max_hold_s
 
@@ -184,7 +194,7 @@ class ChangeGate:
         if self._ref_edges is None:
             return GateVerdict(True, "appeared", presence, 0.0, edges)
 
-        sim = edge_iou(self._ref_edges, edges)
+        rec = edge_recall(self._ref_edges, edges)
         cur_right = right_edge_col(edges, bands=2)
         grew = (
             self._ref_right is not None
@@ -192,17 +202,16 @@ class ChangeGate:
             and int((cur_right - self._ref_right).max()) > self.growth_cols
         )
         if grew:
-            return GateVerdict(True, "grew", presence, sim, edges)
+            return GateVerdict(True, "grew", presence, rec, edges)
 
-        if sim < self.hold_similarity:
-            return GateVerdict(True, "changed", presence, sim, edges)
+        if rec < self.hold_recall:
+            return GateVerdict(True, "changed", presence, rec, edges)
 
-        # Safety backstop if a subtitle held a long time
         age = now - self._ref_at
         if self._ref_had_text and age >= self.max_hold_s:
-            return GateVerdict(True, "refresh", presence, sim, edges)
+            return GateVerdict(True, "refresh", presence, rec, edges)
 
-        return GateVerdict(False, "held", presence, sim, edges)
+        return GateVerdict(False, "held", presence, rec, edges)
 
     def accept(self, edges: np.ndarray, had_text: bool, now: float | None = None) -> None:
         self._ref_edges = edges

@@ -1,14 +1,17 @@
 """Deterministic, zero-ML linguistic and deduplication rules for Russian subtitles.
 
 All rules run in microseconds and target concrete Russian OCR failure modes:
-  1. Embedded-digit & Russian orthography repair (3наю->Знаю, жы->жи, ьыл->был)
+  1. Embedded-digit, symbol (∃->Э), & Russian orthography repair (3наю->Знаю, жы->жи, ьыл->был)
   2. Evidence-based Cyrillic/Latin homoglyph & Ukrainian-letter resolution with
-     line-context language prior (no blind 32-branch truncation)
+     English-dictionary gating + forced-Cyrillic fallback (nricytctbie -> присутствие)
   3. 1-edit intra-Cyrillic visual confusion repair (triggered ONLY on non-words)
-  4. Glued-preposition splitting (вдоме->в доме) and split-word fusing (пр ивет->привет)
+  4. Leading & trailing glued-word splitting (вдоме->в доме, Язакину->Я закину,
+     возрастдля->возраст для) and split-word fusing (пр ивет->привет)
   5. Cross-line hyphen stitching (пере-\\nговоры -> переговоры)
-  6. Player UI filtering, [__]/>> normalization, post-punctuation spacing
-  7. Twin-folded dedup, low-conf jitter filter, and 2-line scroll overlap merger
+  6. Mixed-case glitch normalization (ТаМ->Там, эТо->это), stray `*`/double-comma
+     cleanup, trailing 1-char Latin artifact strip, player UI filtering
+  7. Twin-folded dedup, word-subset suppression, fade-out ghost guard, superset
+     in-place upgrade, and 2-line rolling scroll overlap merger
 """
 
 from __future__ import annotations
@@ -43,7 +46,6 @@ def is_known_russian(word: str) -> bool:
     low = word.lower()
     if get_morph().word_is_known(low):
         return True
-    # Also check folded/unfolded yo via glossary
     return shared_glossary().lookup(low) is not None
 
 
@@ -52,7 +54,6 @@ def lemmatize(word: str) -> str:
     parses = get_morph().parse(low)
     if not parses:
         return low
-    # Prefer a dictionary-backed parse over a guessed/FakeDictionary parse
     for p in parses:
         if p.is_known:
             return shared_glossary().canonical_lemma(p.normal_form)
@@ -71,6 +72,7 @@ def has_cyrillic(s: str) -> bool:
 
 
 _UKR_BEL = set("іїєўґІЇЄЎҐ")
+_SYMBOL_RU = {"\u2203": "Э"}  # math existential '∃' misread for Cyrillic 'Э'
 ONLY_NON_RU = set("dfijlqsvwzDFIJLQRSUVWZ")
 ONLY_RU = set("бжзйлфцчшщъыьэюяёБДЖЗЙЛПФЦЧШЩЪЫЬЭЮЯЁГИ") | _UKR_BEL
 
@@ -81,12 +83,13 @@ _PRIMARY_TO_CYR = {
     "r": "г", "g": "д", "6": "б", "3": "з", "0": "о", "4": "ч",
     "і": "и", "ї": "и", "є": "е", "ў": "у", "ґ": "г",
     "І": "И", "Ї": "И", "Є": "Е", "Ў": "У", "Ґ": "Г",
+    "\u2203": "Э",
     "A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К", "M": "М",
     "O": "О", "P": "Р", "T": "Т", "X": "Х", "Y": "У", "N": "Н",
 }
 
 _AMBIG_TO_CYR = {
-    "n": "пн", "u": "иц", "r": "гр", "b": "вб", "m": "мт", "t": "тг",
+    "n": "пн", "u": "иц", "r": "рг", "b": "вб", "m": "мт", "t": "тг",
     "3": "зэ", "0": "о", "6": "б", "4": "ч",
 }
 
@@ -114,7 +117,6 @@ _LONE_RU = {
     "b": "в", "c": "с", "k": "к", "o": "о", "y": "у", "a": "а",
 }
 
-# Digits inside an alphabetic word -> Russian letter
 _EMBEDDED_DIGIT_RU = {"3": "з", "0": "о", "6": "б", "4": "ч"}
 _EMBEDDED_DIGIT_RU_UP = {"3": "З", "0": "О", "6": "Б", "4": "Ч"}
 
@@ -129,12 +131,16 @@ _CYR_CONFUSIONS = {
     "ч": "у", "у": "ч", "а": "о",
 }
 
-# Common Russian prepositions/particles OCR sometimes glues onto the next word
-_GLUED_PREFIXES = (
+# Common leading Russian prepositions, pronouns, and short particles OCR glues onto the next word
+_GLUED_LEAD = (
+    "при", "про", "без", "под", "над", "для", "вот", "так", "как", "всё", "всю", "все", "это", "что",
     "не", "ни", "на", "по", "за", "от", "до", "из", "об", "со", "во", "ко",
-    "при", "про", "без", "под", "над", "для",
-    "в", "с", "к", "о", "у",
+    "ты", "он", "мы", "вы", "да", "но", "то", "же", "ну",
+    "в", "с", "к", "о", "у", "я",
 )
+
+# Common trailing Russian prepositions/conjunctions OCR glues onto the end of a word (возрастдля)
+_GLUED_TRAIL = ("для", "при", "про", "без", "под", "над", "что", "как", "или")
 
 # Valid Russian derivational/aspectual prefixes for dictionary family linking
 RU_PREFIXES = (
@@ -149,13 +155,11 @@ _SIBILANT_YA = re.compile(r"([жшщчЖШЩЧ])я")
 
 
 # ---------------------------------------------------------------------------
-# Rule 1 & 2: Embedded digits, orthography, homoglyph repair + line prior
+# Rule 1 & 2: Embedded digits, symbols, orthography, homoglyph repair
 # ---------------------------------------------------------------------------
 def _fix_embedded_digits(w: str, cyr_context: bool, sentence_start: bool = False) -> str:
-    """Fix digits OCR misread inside an alphabetic word (3наю->Знаю, 6ыло->было)."""
     if not cyr_context or not any(c.isdigit() for c in w) or not any(c.isalpha() for c in w):
         return w
-    # Leave things like 3D, 4K, MP3, 2024г untouched when mostly digits or Latin acronym
     alpha_count = sum(c.isalpha() for c in w)
     digit_count = sum(c.isdigit() for c in w)
     if digit_count > alpha_count:
@@ -179,8 +183,6 @@ def _fix_embedded_digits(w: str, cyr_context: bool, sentence_start: bool = False
 
 
 def _russian_candidates(w: str, forced: bool = False) -> list[str]:
-    """Generate Cyrillic readings with primary 1-to-1 first, then prioritized branches."""
-    # Fast primary mapping first
     primary: list[str] = []
     ambig_positions: list[tuple[int, str]] = []
     for i, c in enumerate(w):
@@ -201,16 +203,15 @@ def _russian_candidates(w: str, forced: bool = False) -> list[str]:
     if not ambig_positions:
         return [base]
 
-    # Expand up to 4 ambiguous positions cleanly (max 16-32 candidates, never cutting off base)
     cands = [base]
-    for pos, alts in ambig_positions[:4]:
+    for pos, alts in ambig_positions[:5]:
         nxt: list[str] = []
         for s in cands:
             for a in alts:
                 ns = s[:pos] + a + s[pos + 1 :]
                 if ns not in nxt:
                     nxt.append(ns)
-        cands = nxt[:48]
+        cands = nxt[:64]
     return cands
 
 
@@ -256,16 +257,13 @@ def _pick_best_english(cands: list[str], glossary: Glossary) -> str | None:
 
 
 def _repair_orthography(w: str, glossary: Glossary) -> str:
-    """Fix impossible Russian letter combinations, preferring highest-frequency known word."""
     if not w or is_known_russian(w):
         return w
-    # Leading ь / ъ never start a Russian word
     if w[0] in ("ь", "ъ", "Ь", "Ъ") and len(w) >= 2:
         alts = ("в", "б", "л") if w[0].islower() else ("В", "Б", "Л")
         hits = [a + w[1:] for a in alts if is_known_russian(a + w[1:])]
         if hits:
             return min(hits, key=lambda c: glossary.rank(lemmatize(c)))
-    # Impossible ы/ю/я after sibilants/velars
     for pat, repl in ((_SIBILANT_Y, r"\1и"), (_SIBILANT_YU, r"\1у"), (_SIBILANT_YA, r"\1а")):
         cand = pat.sub(repl, w)
         if cand != w and is_known_russian(cand):
@@ -274,10 +272,8 @@ def _repair_orthography(w: str, glossary: Glossary) -> str:
 
 
 def _repair_one_edit_cyrillic(w: str, glossary: Glossary) -> str:
-    """1-substitution visual-confusion repair ONLY for unknown Cyrillic words."""
     if len(w) < 3 or is_known_russian(w):
         return w
-    # Skip capitalized proper nouns (likely names/places not in OpenCorpora)
     if w[0].isupper() and not w.isupper():
         return w
     low = w.lower()
@@ -302,7 +298,6 @@ def _repair_one_edit_cyrillic(w: str, glossary: Glossary) -> str:
     if not hits:
         return w
     hits.sort(key=lambda x: x[0])
-    # Accept if unique match OR dominant frequency (10x more common than runner-up)
     if len(hits) == 1 or (hits[0][0] < 50_000 and hits[1][0] >= hits[0][0] * 10):
         best = hits[0][1]
         if w.isupper():
@@ -313,6 +308,15 @@ def _repair_one_edit_cyrillic(w: str, glossary: Glossary) -> str:
     return w
 
 
+def _normalize_mixed_case(w: str) -> str:
+    """Fix OCR random mid-word capitals (ТаМ -> Там, эТо -> это, эТО -> это)."""
+    if len(w) < 2 or not all(is_cyrillic_char(c) for c in w):
+        return w
+    if w.islower() or w.isupper() or (w[0].isupper() and w[1:].islower()):
+        return w
+    return (w[0].upper() + w[1:].lower()) if w[0].isupper() else w.lower()
+
+
 def fix_word(
     w: str,
     cyr_line: bool = True,
@@ -320,33 +324,43 @@ def fix_word(
     sentence_start: bool = False,
 ) -> str:
     """Resolve one word to its proper script and repair deterministic OCR errors."""
-    if not any(c.isalpha() for c in w):
+    if not any(c.isalpha() or c in _SYMBOL_RU for c in w):
         return w
     glossary = glossary or shared_glossary()
+    for sym, rep in _SYMBOL_RU.items():
+        if sym in w:
+            w = w.replace(sym, rep)
     w = _fix_embedded_digits(w, cyr_line, sentence_start=sentence_start)
 
     not_ru = sum(c in ONLY_NON_RU for c in w)
     not_en = sum(c in ONLY_RU for c in w)
 
-    # Case 1: Only non-Russian evidence (likely English, unless ambiguous look-alike Russian like Net->Нет)
+    # Case 1: Only Latin-exclusive letters (e.g. Explorer, Josh, OR garbled 'nricytctbie')
     if not_ru and not not_en:
-        ru_cands = _russian_candidates(w, forced=False)
-        best_ru = _pick_best_russian(ru_cands, glossary) if ru_cands else None
         lat_cands = _latin_candidates(w)
         best_en = _pick_best_english(lat_cands, glossary)
         if best_en is not None:
             return best_en
-        if best_ru is not None and cyr_line:
-            return best_ru
+        # Not an English word! On a Cyrillic line, test forced Cyrillic -> accept ONLY if known Russian
+        if cyr_line:
+            ru_cands = _russian_candidates(w, forced=True)
+            best_ru = _pick_best_russian(ru_cands, glossary) if ru_cands else None
+            if best_ru is not None:
+                return _normalize_mixed_case(best_ru)
+            if ru_cands:
+                repaired = _repair_one_edit_cyrillic(_repair_orthography(ru_cands[0], glossary), glossary)
+                if is_known_russian(repaired):
+                    return _normalize_mixed_case(repaired)
         return lat_cands[0]
 
-    # Case 2: Both kinds of evidence -> almost always a Russian word with a garbled letter
+    # Case 2: Both kinds of evidence -> garbled Russian word
     if not_ru and not_en:
         ru_cands = _russian_candidates(w, forced=True)
         if ru_cands:
             best = _pick_best_russian(ru_cands, glossary) or ru_cands[0]
             best = _repair_orthography(best, glossary)
-            return _repair_one_edit_cyrillic(best, glossary)
+            best = _repair_one_edit_cyrillic(best, glossary)
+            return _normalize_mixed_case(best)
         return w
 
     # Case 3: Only Cyrillic-exclusive + look-alikes -> Russian
@@ -354,9 +368,10 @@ def fix_word(
         ru_cands = _russian_candidates(w, forced=True)
         best = (_pick_best_russian(ru_cands, glossary) or ru_cands[0]) if ru_cands else w
         best = _repair_orthography(best, glossary)
-        return _repair_one_edit_cyrillic(best, glossary)
+        best = _repair_one_edit_cyrillic(best, glossary)
+        return _normalize_mixed_case(best)
 
-    # Case 4: Pure look-alikes only (e.g. "он"/"on", "нет"/"Het", "OK", "Armory", "Josh")
+    # Case 4: Pure look-alikes only (e.g. "он"/"on", "нет"/"Het", "OK", "Armory")
     ru_cands = _russian_candidates(w, forced=True)
     lat_cands = _latin_candidates(w)
     best_ru = _pick_best_russian(ru_cands, glossary) if ru_cands else None
@@ -364,40 +379,48 @@ def fix_word(
 
     if cyr_line:
         if best_ru is not None:
-            return best_ru
+            return _normalize_mixed_case(best_ru)
         if best_en is not None:
             return best_en
-        return ru_cands[0] if ru_cands else w
+        return _normalize_mixed_case(ru_cands[0]) if ru_cands else w
     else:
         if best_en is not None:
             return best_en
         if best_ru is not None:
-            return best_ru
+            return _normalize_mixed_case(best_ru)
         return lat_cands[0]
 
 
 # ---------------------------------------------------------------------------
-# Rule 4: Glued-word splitting & split-word fusing
+# Rule 4: Leading & trailing glued-word splitting + split-word fusing
 # ---------------------------------------------------------------------------
 def _split_glued_word(w: str) -> str:
-    """Split OCR-glued preposition+word (вдоме -> в доме, незнаю -> не знаю)."""
-    if len(w) < 4 or is_known_russian(w):
+    """Split OCR-glued function words (вдоме->в доме, Язакину->Я закину, возрастдля->возраст для)."""
+    if len(w) < 3 or is_known_russian(w):
         return w
     low = w.lower()
     if not all(is_cyrillic_char(c) for c in low):
         return w
-    for pref in _GLUED_PREFIXES:
-        if low.startswith(pref) and len(low) - len(pref) >= 3:
+
+    # Leading glued preposition / pronoun / particle
+    for pref in _GLUED_LEAD:
+        if low.startswith(pref):
             tail = low[len(pref) :]
-            if get_morph().word_is_known(tail):
-                head = w[: len(pref)]
-                rest = w[len(pref) :]
-                return f"{head} {rest}"
+            min_tail = 1 if pref in ("да", "но", "ну") and tail == "я" else 3
+            if len(tail) >= min_tail and get_morph().word_is_known(tail):
+                return f"{w[: len(pref)]} {w[len(pref) :]}"
+
+    # Trailing glued preposition / conjunction (e.g. возрастдля -> возраст для)
+    for suf in _GLUED_TRAIL:
+        if low.endswith(suf) and len(low) - len(suf) >= 4:
+            head = low[: -len(suf)]
+            if get_morph().word_is_known(head):
+                return f"{w[: -len(suf)]} {w[-len(suf) :]}"
+
     return w
 
 
 def _fuse_split_tokens(tokens: list[str]) -> list[str]:
-    """Fuse adjacent fragments split by a spurious OCR space (пр ивет -> привет)."""
     if len(tokens) < 2:
         return tokens
     out: list[str] = []
@@ -410,7 +433,7 @@ def _fuse_split_tokens(tokens: list[str]) -> list[str]:
                 and b.isalpha()
                 and all(is_cyrillic_char(c) for c in a + b)
                 and not (is_known_russian(a) and is_known_russian(b))
-                and a.lower() not in _GLUED_PREFIXES
+                and a.lower() not in _GLUED_LEAD
             ):
                 joined = a + b
                 if get_morph().word_is_known(joined.lower()):
@@ -425,8 +448,11 @@ def _fuse_split_tokens(tokens: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 # Rule 5 & 6: Line cleaning, hyphen stitching, player UI filtering
 # ---------------------------------------------------------------------------
-_WORD_SPAN_RE = re.compile(r"[^\W_]+")
+_WORD_SPAN_RE = re.compile(r"[^\W_\u2203]+|\u2203[^\W_]+")
 _PUNCT_SPACE_RE = re.compile(r"(?<=[А-Яа-яЁё»\"')])([,.!?:;…])(?=[А-Яа-яЁё«])")
+_DUP_PUNCT_RE = re.compile(r"\s*,\s*,+\s*")
+_STRAY_STAR_RE = re.compile(r"\*(?=[А-Яа-яЁё])|(?<=[А-Яа-яЁё])\*")
+_TRAIL_LAT_SPECK_RE = re.compile(r"(?<=[.!?…»\"])\s+[A-Za-z]$")
 _BLEEP_RE = re.compile(r"\[[\s_—–\-.1lI|]{1,5}\]?")
 _SPEAKER_RE = re.compile(r"(?<!\S)>{1,3}(?=\s|\S)")
 _PLAYER_TIME_RE = re.compile(r"\d{1,2}:\d{2}\s*/\s*\d{1,2}:\d{2}")
@@ -447,16 +473,19 @@ def is_player_ui(row: str) -> bool:
 
 
 def clean_line(text: str, glossary: Glossary | None = None) -> str:
-    """Apply all per-line deterministic cleanup and script-resolution rules."""
     glossary = glossary or shared_glossary()
     text = _BLEEP_RE.sub(" [__] ", text)
     text = _SPEAKER_RE.sub(">> ", text)
+    text = _STRAY_STAR_RE.sub("", text)
+    if has_cyrillic(text):
+        text = _TRAIL_LAT_SPECK_RE.sub("", text.strip())
     raw_toks = text.split()
     if not raw_toks:
         return ""
 
-    # Line-context language prior
-    cyr_tokens = sum(1 for t in raw_toks if any(c in ONLY_RU for c in t) or has_cyrillic(t))
+    cyr_tokens = sum(
+        1 for t in raw_toks if any(c in ONLY_RU or c in _SYMBOL_RU for c in t) or has_cyrillic(t)
+    )
     cyr_line = cyr_tokens >= max(1, (len(raw_toks) + 1) // 2)
 
     fixed_toks: list[str] = []
@@ -470,7 +499,6 @@ def clean_line(text: str, glossary: Glossary | None = None) -> str:
         )
         fixed_toks.append(fixed)
 
-    # Fuse broken fragments BEFORE splitting glued prepositions
     fixed_toks = _fuse_split_tokens(fixed_toks)
     split_toks: list[str] = []
     for tok in fixed_toks:
@@ -479,12 +507,11 @@ def clean_line(text: str, glossary: Glossary | None = None) -> str:
         )
     out = " ".join(split_toks)
     out = _PUNCT_SPACE_RE.sub(r"\1 ", out)
+    out = _DUP_PUNCT_RE.sub(", ", out)
     return out.strip()
 
 
 def stitch_wrapped_hyphens(multiline: str) -> str:
-    """Stitch words split across two subtitle rows with a trailing hyphen."""
-
     def _join(m: re.Match) -> str:
         joined = m.group(1) + m.group(2)
         if is_known_russian(joined):
@@ -495,7 +522,6 @@ def stitch_wrapped_hyphens(multiline: str) -> str:
 
 
 def known_word_ratio(text: str, glossary: Glossary | None = None) -> float:
-    """Fraction of alphabetic tokens recognized as valid Russian or English words."""
     glossary = glossary or shared_glossary()
     words = _WORD_SPAN_RE.findall(text)
     alpha = [w for w in words if any(c.isalpha() for c in w)]
@@ -508,7 +534,7 @@ def known_word_ratio(text: str, glossary: Glossary | None = None) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Rule 7: Dedup, jitter filter, and 2-line rolling scroll overlap merger
+# Rule 7: Dedup, subset/ghost suppression, superset upgrade, & scroll overlap
 # ---------------------------------------------------------------------------
 _TWIN_FOLD = str.maketrans(
     {
@@ -518,8 +544,9 @@ _TWIN_FOLD = str.maketrans(
     }
 )
 
-JITTER_WINDOW_S = 0.55
+JITTER_WINDOW_S = 0.65
 JITTER_CONF = 0.90
+SUBSET_WINDOW_S = 3.0
 
 
 def line_key(text: str) -> str:
@@ -530,8 +557,15 @@ def fold_twins(key: str) -> str:
     return key.translate(_TWIN_FOLD)
 
 
+def _word_set(text: str) -> set[str]:
+    return {
+        fold_twins(fold_yo(w.lower()))
+        for w in _WORD_SPAN_RE.findall(text)
+        if any(c.isalpha() for c in w)
+    }
+
+
 def edit_distance(a: str, b: str, cap: int) -> int:
-    """Bounded Levenshtein distance; exits early past `cap`."""
     if abs(len(a) - len(b)) > cap:
         return cap + 1
     prev = list(range(len(b) + 1))
@@ -569,6 +603,9 @@ def same_subtitle(key: str, last_key: str, since_s: float, min_conf: float) -> b
     fk, fl = fold_twins(key), fold_twins(last_key)
     if fk == fl or (len(fk) >= 8 and fk in fl):
         return True
+    # Short substring fragment (e.g. "ВЫ" right after "Там ВЫ")
+    if since_s <= SUBSET_WINDOW_S and len(fk) >= 2 and fk in fl:
+        return True
     if since_s <= JITTER_WINDOW_S and min_conf < JITTER_CONF:
         cap = max(2, int(0.06 * len(fl)))
         return edit_distance(fk, fl, cap) <= cap
@@ -590,29 +627,50 @@ def _is_prefix_growth(prev_key: str, new_key: str) -> bool:
 
 
 def classify_transition(
-    prev_text: str, new_text: str, since_s: float, min_conf: float
+    prev_text: str,
+    new_text: str,
+    since_s: float,
+    min_conf: float,
+    prev_conf: float = 1.0,
+    prev_ratio: float = 1.0,
+    new_ratio: float = 1.0,
 ) -> tuple[str, str, str]:
     """Classify how `new_text` relates to `prev_text`.
 
     Returns `(action, text_to_show, delta_baseline)`:
-      - `("same", "", "")` — duplicate, ignore
-      - `("replace", new_text, prev_text)` — in-place growth of the current entry
-      - `("scroll", new_lines_only, "")` — rolling 2/3-line caption scrolled up:
-            only the newly revealed bottom line(s) are appended & counted!
+      - `("same", "", "")` — duplicate, strict subset, or fade-out ghost re-read
+      - `("replace", new_text, prev_text)` — in-place growth or superset recovery
+      - `("scroll", new_lines_only, "")` — rolling 2/3-line caption scrolled up
       - `("new", new_text, "")` — distinct new subtitle
     """
     prev_key = line_key(prev_text)
     new_key = line_key(new_text)
-    if same_subtitle(new_key, prev_key, since_s, min_conf):
+    if same_subtitle(new_key, prev_key, since_s, min(min_conf, prev_conf)):
         return "same", "", ""
 
     if prev_text:
+        prev_words = _word_set(prev_text)
+        new_words = _word_set(new_text)
+
+        # 1. Word-subset suppression (e.g. "они вообще / меня" after "они и вообще мы жили в / меня")
+        if new_words and prev_words and new_words.issubset(prev_words):
+            return "same", "", ""
+
+        # 2. Fade-out corrupted ghost guard: high word overlap with worse quality
+        if prev_words and new_words:
+            overlap = len(prev_words & new_words)
+            overlap_on_new = overlap / float(len(new_words))
+            overlap_on_prev = overlap / float(len(prev_words))
+
+            if overlap_on_new >= 0.65 and overlap_on_prev >= 0.60:
+                # Same subtitle re-read with slight corruption or missing words
+                if (new_ratio < prev_ratio) or (min_conf < prev_conf and len(new_words) <= len(prev_words)):
+                    return "same", "", ""
+
+        # 3. Rolling 2/3-line scroll overlap
         prev_rows = [r for r in prev_text.split("\n") if r.strip()]
         new_rows = [r for r in new_text.split("\n") if r.strip()]
-
-        # Detect rolling scroll: previous bottom row(s) moved up to top of new caption
         if len(prev_rows) >= 2 and len(new_rows) >= 2:
-            # Check overlap of k rows (tail of prev_rows == head of new_rows)
             max_k = min(len(prev_rows), len(new_rows))
             for k in range(max_k, 0, -1):
                 if all(
@@ -623,8 +681,20 @@ def classify_transition(
                         return "same", "", ""
                     return "scroll", "\n".join(novel), ""
 
-        # Check in-place prefix growth (same subtitle still being typed)
+        # 4. In-place prefix growth OR superset recovery (frame 2 recovered dropped middle words)
         if _is_prefix_growth(prev_key, new_key):
+            # Don't overwrite a clean line with a lower-confidence corrupted variant of same length
+            if len(new_words) <= len(prev_words) and new_ratio <= prev_ratio and min_conf < prev_conf:
+                return "same", "", ""
+            return "replace", new_text, prev_text
+
+        if (
+            prev_words
+            and new_words
+            and len(new_words) > len(prev_words)
+            and (len(prev_words & new_words) / float(len(prev_words))) >= 0.70
+            and since_s <= 4.0
+        ):
             return "replace", new_text, prev_text
 
     return "new", new_text, ""
