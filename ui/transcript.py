@@ -14,6 +14,7 @@ Why a custom painted scroll area instead of QTextEdit HTML:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import sys
 
 from PyQt5.QtCore import QPoint, QRect, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter
@@ -22,7 +23,8 @@ from PyQt5.QtWidgets import QAbstractScrollArea, QApplication, QToolTip
 from core.dictionary import WordToken
 
 
-MAX_ENTRIES = 600
+MAX_ENTRIES = 2000
+_FONT_FAMILY = "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans"
 PAD_X = 14
 PAD_Y = 12
 ENTRY_GAP = 16
@@ -55,6 +57,7 @@ class InterlinearTranscript(QAbstractScrollArea):
     """Word-aligned interlinear Russian transcript with click-to-toggle Known."""
 
     word_clicked = pyqtSignal(str)  # lemma
+    line_copied = pyqtSignal(str)   # copied single subtitle entry
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -65,8 +68,8 @@ class InterlinearTranscript(QAbstractScrollArea):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        self._word_font = QFont("Segoe UI", 18)
-        self._gloss_font = QFont("Segoe UI", 10)
+        self._word_font = QFont(_FONT_FAMILY, 18)
+        self._gloss_font = QFont(_FONT_FAMILY, 10)
         self._word_fm = QFontMetrics(self._word_font)
         self._gloss_fm = QFontMetrics(self._gloss_font)
 
@@ -240,7 +243,7 @@ class InterlinearTranscript(QAbstractScrollArea):
         p.fillRect(self.viewport().rect(), QColor("#101318"))
 
         if not self._layouts:
-            p.setFont(QFont("Segoe UI", 13))
+            p.setFont(QFont(_FONT_FAMILY, 13))
             p.setPen(QColor("#5b6676"))
             p.drawText(
                 self.viewport().rect().adjusted(24, 24, -24, -24),
@@ -332,10 +335,23 @@ class InterlinearTranscript(QAbstractScrollArea):
             self.viewport().update()
         super().leaveEvent(event)
 
+    def _hit_entry(self, pos: QPoint) -> _TranscriptEntry | None:
+        doc_y = pos.y() + self.verticalScrollBar().value()
+        for entry, lay in zip(self._entries, self._layouts):
+            if lay.top <= doc_y <= lay.top + lay.height:
+                return entry
+        return None
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             tok = self._hit_test(event.pos())
             if tok is not None and tok.is_russian and tok.lemma:
                 self.word_clicked.emit(tok.lemma)
+                return
+        elif event.button() == Qt.RightButton:
+            entry = self._hit_entry(event.pos())
+            if entry is not None and entry.text:
+                QApplication.clipboard().setText(entry.text)
+                self.line_copied.emit(entry.text)
                 return
         super().mousePressEvent(event)

@@ -7,11 +7,25 @@ single thread so small subtitle strips do not wake 16 cores every poll cycle.
 
 from __future__ import annotations
 
+import importlib.util
+import platform
 import sys
 
 PREIMPORT_ERRORS: list[str] = []
 
-for _mod in ("numpy", "cv2", "onnxruntime"):
+
+def _will_use_mnn() -> bool:
+    arch = platform.machine().lower()
+    if "arm" not in arch and "aarch64" not in arch:
+        return False
+    try:
+        return importlib.util.find_spec("MNN") is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_PRELOAD_MODS = ("numpy", "cv2") if _will_use_mnn() else ("numpy", "cv2", "onnxruntime")
+for _mod in _PRELOAD_MODS:
     try:
         __import__(_mod)
     except Exception as _exc:  # noqa: BLE001

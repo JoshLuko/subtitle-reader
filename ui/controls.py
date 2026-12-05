@@ -29,6 +29,7 @@ class TargetingControls(QWidget):
     def __init__(self, initial: Rect, parent=None):
         super().__init__(parent)
         self._updating = False
+        self._current_rect = initial
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 4)
@@ -101,8 +102,13 @@ class TargetingControls(QWidget):
         ed.setToolTip(tip)
         ed.setAlignment(Qt.AlignRight)
         ed.returnPressed.connect(self._emit_rect)
-        ed.editingFinished.connect(self._emit_rect)
+        ed.editingFinished.connect(lambda e=ed: self._on_edit_finished(e))
         return ed
+
+    def _on_edit_finished(self, ed: QLineEdit) -> None:
+        # Only submit on focus-out when the user actually typed a change
+        if ed.isModified():
+            self._emit_rect()
 
     def _make_dpad(self, text: str, tip: str, dx: int, dy: int) -> QPushButton:
         btn = QPushButton(text)
@@ -115,10 +121,14 @@ class TargetingControls(QWidget):
             "QPushButton:pressed { background:#2d4a3a; }"
         )
         btn.setToolTip(tip)
+        btn.setAutoRepeat(True)
+        btn.setAutoRepeatDelay(300)
+        btn.setAutoRepeatInterval(85)
         btn.clicked.connect(lambda: self.nudged.emit(dx, dy))
         return btn
 
     def set_rect(self, rect: Rect, manual: bool, locked: bool = False) -> None:
+        self._current_rect = rect
         # Don't clobber active typing
         if any(ed.hasFocus() for ed in (self.ed_x, self.ed_y, self.ed_w, self.ed_h)):
             return
@@ -128,6 +138,8 @@ class TargetingControls(QWidget):
             self.ed_y.setText(str(rect.y))
             self.ed_w.setText(str(rect.w))
             self.ed_h.setText(str(rect.h))
+            for ed in (self.ed_x, self.ed_y, self.ed_w, self.ed_h):
+                ed.setModified(False)
             if manual:
                 self.mode_lbl.setText("Manual")
                 self.mode_lbl.setStyleSheet("color:#f2c46d; font-size:12px; font-weight:bold; background:transparent;")
@@ -150,4 +162,10 @@ class TargetingControls(QWidget):
             h = max(24, int(self.ed_h.text()))
         except ValueError:
             return
-        self.rect_submitted.emit(Rect(x, y, w, h))
+        for ed in (self.ed_x, self.ed_y, self.ed_w, self.ed_h):
+            ed.setModified(False)
+        rect = Rect(x, y, w, h)
+        if rect == self._current_rect:
+            return
+        self._current_rect = rect
+        self.rect_submitted.emit(rect)

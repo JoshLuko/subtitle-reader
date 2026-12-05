@@ -22,7 +22,7 @@ import numpy as np
 
 _DILATE_K = np.ones((3, 3), np.uint8)
 _PRESENCE_TILE = 20
-_WORK_HEIGHT = 96
+_WORK_HEIGHT = 64
 
 
 def to_gray(frame: np.ndarray) -> np.ndarray:
@@ -52,15 +52,17 @@ def edge_features(frame: np.ndarray) -> tuple[float, np.ndarray]:
         g = cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
 
     canny = cv2.Canny(g, 80, 200)
-    edges_f = (canny > 0).astype(np.float32)
+    edges_u8 = (canny > 0).astype(np.uint8)
 
     tile = max(3, int(round(_PRESENCE_TILE * scale)))
-    if edges_f.shape[0] < tile or edges_f.shape[1] < tile:
-        presence = float(edges_f.mean())
+    if edges_u8.shape[0] < tile or edges_u8.shape[1] < tile:
+        presence = float(edges_u8.mean())
     else:
-        presence = float(cv2.blur(edges_f, (tile, tile)).max())
+        # uint8 boxFilter scaled by 255 avoids full float32 allocation on ARM
+        blurred = cv2.boxFilter(canny, ddepth=cv2.CV_8U, ksize=(tile, tile), normalize=True)
+        presence = float(blurred.max()) / 255.0
 
-    dilated = cv2.dilate((canny > 0).astype(np.uint8), _DILATE_K) > 0
+    dilated = cv2.dilate(edges_u8, _DILATE_K) > 0
     return presence, dilated
 
 
@@ -106,12 +108,13 @@ def edge_iou(a: np.ndarray, b: np.ndarray) -> float:
     return inter / union
 
 
-def right_edge_col(mask: np.ndarray, bands: int = 2) -> np.ndarray:
-    """Rightmost ink column per horizontal band to detect rolling-caption growth."""
+def span_cols(mask: np.ndarray, bands: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """(leftmost, rightmost) ink column per horizontal band to detect centered/rolling growth."""
     h = mask.shape[0]
-    out = np.full(bands, -1, dtype=np.int32)
+    lefts = np.full(bands, -1, dtype=np.int32)
+    rights = np.full(bands, -1, dtype=np.int32)
     if mask.size == 0:
-        return out
+        return lefts, rights
     for i in range(bands):
         sub = mask[int(i * h / bands) : int((i + 1) * h / bands)]
         if sub.size == 0:
@@ -122,8 +125,14 @@ def right_edge_col(mask: np.ndarray, bands: int = 2) -> np.ndarray:
             continue
         hit = np.flatnonzero(col >= max(2.0, peak * 0.15))
         if hit.size:
-            out[i] = int(hit[-1])
-    return out
+            lefts[i] = int(hit[0])
+            rights[i] = int(hit[-1])
+    return lefts, rights
+
+
+def right_edge_col(mask: np.ndarray, bands: int = 2) -> np.ndarray:
+    """Rightmost ink column per horizontal band to detect rolling-caption growth."""
+    return span_cols(mask, bands=bands)[1]
 
 
 def guard_has_new_text(
@@ -153,17 +162,20 @@ class ChangeGate:
 
     def __init__(
         self,
-        presence_threshold: float = 0.14,
-        hold_recall: float = 0.78,
-        growth_cols: int = 8,
-        max_hold_s: float = 3.5,
+        presence_threshold: float = 0.13,
+        hold_recall: float = 0.84,
+        growth_cols: int = 5,
+        max_hold_s: float = 1.8,
+        empty_refresh_s: float = 1.0,
     ):
         self.presence_threshold = presence_threshold
         self.hold_recall = hold_recall
         self.growth_cols = growth_cols
         self.max_hold_s = max_hold_s
+        self.empty_refresh_s = empty_refresh_s
 
         self._ref_edges: np.ndarray | None = None
+        self._ref_left: np.ndarray | None = None
         self._ref_right: np.ndarray | None = None
         self._ref_at: float = 0.0
         self._ref_had_text: bool = False
@@ -171,6 +183,7 @@ class ChangeGate:
 
     def reset(self) -> None:
         self._ref_edges = None
+        self._ref_left = None
         self._ref_right = None
         self._ref_at = 0.0
         self._ref_had_text = False
@@ -185,6 +198,7 @@ class ChangeGate:
             self._absent_frames += 1
             if self._absent_frames >= 2:
                 self._ref_edges = None
+                self._ref_left = None
                 self._ref_right = None
                 self._ref_had_text = False
             return GateVerdict(False, "empty", presence, 0.0, edges)
@@ -194,27 +208,43 @@ class ChangeGate:
         if self._ref_edges is None:
             return GateVerdict(True, "appeared", presence, 0.0, edges)
 
+        age = now - self._ref_at
+
+        # When the reference frame had NO subtitle (textured video background), one-way
+        # recall misses brand-new text painted on top! Use symmetric IoU + fast refresh.
+        if not self._ref_had_text:
+            iou = edge_iou(self._ref_edges, edges)
+            if iou < 0.84:
+                return GateVerdict(True, "appeared", presence, iou, edges)
+            if age >= self.empty_refresh_s:
+                return GateVerdict(True, "refresh", presence, iou, edges)
+            return GateVerdict(False, "held", presence, iou, edges)
+
         rec = edge_recall(self._ref_edges, edges)
-        cur_right = right_edge_col(edges, bands=2)
-        grew = (
+        cur_left, cur_right = span_cols(edges, bands=2)
+        grew_right = (
             self._ref_right is not None
             and cur_right.shape == self._ref_right.shape
             and int((cur_right - self._ref_right).max()) > self.growth_cols
         )
-        if grew:
+        # Catch a 1-line subtitle expanding to a 2nd row band
+        new_band = (
+            self._ref_right is not None
+            and any(int(r0) < 0 and int(r1) >= 0 for r0, r1 in zip(self._ref_right, cur_right))
+        )
+        if grew_right or new_band:
             return GateVerdict(True, "grew", presence, rec, edges)
 
         if rec < self.hold_recall:
             return GateVerdict(True, "changed", presence, rec, edges)
 
-        age = now - self._ref_at
-        if self._ref_had_text and age >= self.max_hold_s:
+        if age >= self.max_hold_s:
             return GateVerdict(True, "refresh", presence, rec, edges)
 
         return GateVerdict(False, "held", presence, rec, edges)
 
     def accept(self, edges: np.ndarray, had_text: bool, now: float | None = None) -> None:
         self._ref_edges = edges
-        self._ref_right = right_edge_col(edges, bands=2)
+        self._ref_left, self._ref_right = span_cols(edges, bands=2)
         self._ref_at = time.monotonic() if now is None else now
         self._ref_had_text = had_text

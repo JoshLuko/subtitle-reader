@@ -33,6 +33,7 @@ class DictionaryPanel(QWidget):
         self.d = dictionary
         self.show_known = True
         self.show_unknown = True
+        self.defined_only = False
         self._query = ""
         self._items: dict[str, QTreeWidgetItem] = {}
         self._order: list[str] = []
@@ -105,6 +106,8 @@ class DictionaryPanel(QWidget):
         known = bool(it.data(0, Qt.UserRole))
         if not (self.show_known if known else self.show_unknown):
             return False
+        if self.defined_only and not bool(it.data(0, Qt.UserRole + 1)):
+            return False
         if not self._query:
             return True
         lemma = (it.data(1, Qt.UserRole) or "").lower()
@@ -128,6 +131,7 @@ class DictionaryPanel(QWidget):
         it.setForeground(1, QColor("#c8d3e0" if fam.known else "#eef3fa"))
         it.setText(2, f"{fam.nforms} ({fam.tally})")
         it.setData(0, Qt.UserRole, bool(fam.known))
+        it.setData(0, Qt.UserRole + 1, bool(fam.short_gloss))
         tip = self._row_tooltip(fam)
         it.setToolTip(0, "Click to toggle Known / Unknown")
         it.setToolTip(1, tip)
@@ -160,8 +164,15 @@ class DictionaryPanel(QWidget):
 
     # -- public updates ------------------------------------------------------
     def counts(self) -> tuple[int, int]:
-        known = sum(1 for it in self._items.values() if it.data(0, Qt.UserRole))
-        return known, len(self._items) - known
+        if self.defined_only:
+            items = [it for it in self._items.values() if it.data(0, Qt.UserRole + 1)]
+        else:
+            items = list(self._items.values())
+        known = sum(1 for it in items if it.data(0, Qt.UserRole))
+        return known, len(items) - known
+
+    def undefined_count(self) -> int:
+        return sum(1 for it in self._items.values() if not it.data(0, Qt.UserRole + 1))
 
     def refresh_lemmas(self, lemmas: list[str]) -> None:
         for lem in dict.fromkeys(lemmas):
@@ -182,9 +193,11 @@ class DictionaryPanel(QWidget):
                     it.takeChildren()
                     self._fill_children(it)
 
-    def set_filter(self, known: bool, unknown: bool) -> None:
+    def set_filter(self, known: bool, unknown: bool, defined_only: bool | None = None) -> None:
         self.show_known = known
         self.show_unknown = unknown
+        if defined_only is not None:
+            self.defined_only = defined_only
         self._reapply_filters()
 
     def _on_search(self, text: str) -> None:

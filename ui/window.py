@@ -88,15 +88,22 @@ class MainWindow(QWidget):
         bar.addWidget(self.btn_pause)
 
         self.btn_copy = QPushButton("Copy")
-        self.btn_copy.setToolTip("Copy clean Russian transcript (Ctrl+Shift+C)")
+        self.btn_copy.setToolTip("Copy full transcript (Ctrl+C); right-click any line to copy just that line")
         self.btn_copy.clicked.connect(self._on_copy)
         bar.addWidget(self.btn_copy)
+
+        self.btn_clear = QPushButton("Clear")
+        self.btn_clear.setToolTip("Clear transcript for a new video (Personal Dictionary is kept)")
+        self.btn_clear.clicked.connect(self._on_clear)
+        bar.addWidget(self.btn_clear)
 
         bar.addStretch(1)
 
         self.btn_known = QPushButton("Knowns")
         self.btn_unknown = QPushButton("Unknowns")
-        for b in (self.btn_known, self.btn_unknown):
+        self.btn_defined = QPushButton("Defined Only")
+        self.btn_defined.setToolTip("Hide entries without an English definition (proper nouns, slang, or legacy OCR typos)")
+        for b in (self.btn_known, self.btn_unknown, self.btn_defined):
             b.setCheckable(True)
             b.setChecked(True)
             b.toggled.connect(self._on_filter)
@@ -122,6 +129,9 @@ class MainWindow(QWidget):
         self.splitter = QSplitter(Qt.Horizontal)
         self.transcript = InterlinearTranscript()
         self.transcript.word_clicked.connect(self._on_transcript_word_clicked)
+        self.transcript.line_copied.connect(
+            lambda _txt: self.lbl_status.setText("Copied subtitle line to clipboard")
+        )
         self.splitter.addWidget(self.transcript)
 
         self.dict_panel = DictionaryPanel(dictionary)
@@ -145,6 +155,7 @@ class MainWindow(QWidget):
 
         # -- Signals & shortcuts ---------------------------------------------
         worker.transcript_ready.connect(self._on_transcript_event, Qt.QueuedConnection)
+        worker.dict_changed.connect(self._on_dict_changed, Qt.QueuedConnection)
         worker.area_changed.connect(self._on_area_changed, Qt.QueuedConnection)
         worker.status_changed.connect(self.lbl_status.setText, Qt.QueuedConnection)
 
@@ -173,13 +184,24 @@ class MainWindow(QWidget):
         self.transcript.copy_all()
         self.lbl_status.setText("Transcript copied to clipboard")
 
+    def _on_clear(self) -> None:
+        self.transcript.clear()
+        self.worker.clear_stream()
+        self.lbl_status.setText("Transcript cleared")
+
     def _on_show_dict(self, on: bool) -> None:
         self.dict_panel.setVisible(on)
         self.btn_known.setVisible(on)
         self.btn_unknown.setVisible(on)
+        self.btn_defined.setVisible(on)
 
     def _on_filter(self, _on: bool = False) -> None:
-        self.dict_panel.set_filter(self.btn_known.isChecked(), self.btn_unknown.isChecked())
+        defined_only = self.btn_defined.isChecked()
+        self.dict_panel.set_filter(
+            self.btn_known.isChecked(), self.btn_unknown.isChecked(), defined_only
+        )
+        self._save_ui_pref("defined_only", defined_only)
+        self._update_counts()
 
     # -- targeting handlers --------------------------------------------------
     def _on_manual_rect(self, rect: Rect) -> None:
@@ -208,6 +230,11 @@ class MainWindow(QWidget):
             self.dict_panel.refresh_lemmas(ev.changed_lemmas)
             self._update_counts()
 
+    def _on_dict_changed(self, lemmas: list[str]) -> None:
+        if lemmas:
+            self.dict_panel.refresh_lemmas(lemmas)
+            self._update_counts()
+
     def _on_transcript_word_clicked(self, lemma: str) -> None:
         new_known = self.dictionary.toggle(lemma)
         self.transcript.update_known(lemma, new_known)
@@ -220,19 +247,31 @@ class MainWindow(QWidget):
 
     def _update_counts(self) -> None:
         k, u = self.dict_panel.counts()
-        self.lbl_counts.setText(f"Known: {k}  ·  Unknown: {u}")
+        if self.dict_panel.defined_only:
+            hidden = self.dict_panel.undefined_count()
+            self.lbl_counts.setText(f"Known: {k}  ·  Unknown: {u}  ({hidden} undefined hidden)")
+        else:
+            self.lbl_counts.setText(f"Known: {k}  ·  Unknown: {u}")
 
     # -- preferences ---------------------------------------------------------
     def _load_ui_prefs(self) -> None:
-        if not self._settings_path or not os.path.isfile(self._settings_path):
-            return
-        try:
-            with open(self._settings_path, encoding="utf-8") as f:
-                data = json.load(f)
-            if data.get("interlinear"):
-                self.btn_interlinear.setChecked(True)
-        except Exception:  # noqa: BLE001
-            pass
+        defined_only = True
+        if self._settings_path and os.path.isfile(self._settings_path):
+            try:
+                with open(self._settings_path, encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("interlinear"):
+                    self.btn_interlinear.setChecked(True)
+                if isinstance(data.get("defined_only"), bool):
+                    defined_only = data["defined_only"]
+            except Exception:  # noqa: BLE001
+                pass
+        self.btn_defined.blockSignals(True)
+        self.btn_defined.setChecked(defined_only)
+        self.btn_defined.blockSignals(False)
+        self.dict_panel.set_filter(
+            self.btn_known.isChecked(), self.btn_unknown.isChecked(), defined_only
+        )
 
     def _save_ui_pref(self, key: str, value) -> None:
         if not self._settings_path:

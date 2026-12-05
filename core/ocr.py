@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import platform
 
+import cv2
 import numpy as np
 
 from .static import OcrBox
@@ -64,13 +65,21 @@ def _prefer_mnn() -> bool:
 
 
 class OcrEngine:
-    """Lazy-loaded RapidOCR PP-OCRv5 eslav engine."""
+    """Lazy-loaded RapidOCR PP-OCRv5 eslav engine with pixel-verified line caching."""
 
     def __init__(self, model_dir: str = DEFAULT_MODEL_DIR, min_score: float = 0.48):
         self.model_dir = model_dir
         self.min_score = min_score
         self._ocr = None
+        self._map_boxes = None
         self.backend_name = "unloaded"
+        # Cached line crops from previous frame: (ix0, iy0, ix1, iy1, gray_patch, txt, score)
+        self._prev_lines: list[tuple[int, int, int, int, np.ndarray, str, float]] = []
+        self._prev_shape: tuple[int, int] | None = None
+
+    def reset_cache(self) -> None:
+        self._prev_lines.clear()
+        self._prev_shape = None
 
     def load(self) -> None:
         if self._ocr is not None:
@@ -92,10 +101,10 @@ class OcrEngine:
             "Det.ocr_version": OCRVersion.PPOCRV5,
             "Det.model_type": ModelType.MOBILE,
             "Det.limit_type": "max",
-            "Det.limit_side_len": 960,
-            "Det.thresh": 0.25,
-            "Det.box_thresh": 0.35,
-            "Det.unclip_ratio": 1.8,
+            "Det.limit_side_len": 1024,
+            "Det.thresh": 0.28,
+            "Det.box_thresh": 0.45,
+            "Det.unclip_ratio": 1.65,
             "Rec.engine_type": engine_type,
             "Rec.lang_type": LangRec.ESLAV,
             "Rec.ocr_version": OCRVersion.PPOCRV5,
@@ -113,8 +122,16 @@ class OcrEngine:
             ocr = RapidOCR(params=params)
 
         if use_mnn:
+            # 2 threads is the Cortex-A76 MNN sweet spot (~2x faster Det/Rec than 1 or 4 threads
+            # while leaving 2 cores free for browser + compositor, with zero spin when idle).
             try:
-                for stage in (ocr._load_det_model(), ocr._load_rec_model()):
+                stages = (
+                    getattr(ocr, "text_det", None) or ocr._load_det_model(),
+                    getattr(ocr, "text_rec", None) or ocr._load_rec_model(),
+                )
+                for stage in stages:
+                    if stage is None:
+                        continue
                     sess = stage.session
                     sess.session = sess.interpreter.createSession(
                         {"numThread": 2, "precision": "low", "backend": "CPU"}
@@ -123,32 +140,194 @@ class OcrEngine:
             except Exception:  # noqa: BLE001
                 pass
 
+        try:
+            from rapidocr.main import map_boxes_to_original
+
+            self._map_boxes = map_boxes_to_original
+        except Exception:  # noqa: BLE001
+            self._map_boxes = None
+
         self._ocr = ocr
         self.backend_name = "MNN-FP16" if use_mnn else "ONNX-CPU"
 
+    def _match_cached_line(
+        self,
+        gray_full: np.ndarray,
+        ix0: int,
+        iy0: int,
+        ix1: int,
+        iy1: int,
+    ) -> tuple[int, int, int, int, np.ndarray, str, float] | None:
+        """Check if a detected line box is pixel-identical (in place or scrolled vertically)."""
+        if not self._prev_lines:
+            return None
+        h = gray_full.shape[0]
+        bw, bh = ix1 - ix0, iy1 - iy0
+        for px0, py0, px1, py1, pgray, ptxt, psc in self._prev_lines:
+            pw, ph = px1 - px0, py1 - py0
+            if abs(ix0 - px0) > 6 or abs(bw - pw) > 6 or abs(bh - ph) > 5:
+                continue
+            cand_ys = (
+                (py0,)
+                if abs(iy0 - py0) <= 5
+                else (iy0, iy0 - 1, iy0 + 1, iy0 - 2, iy0 + 2, iy0 - 3, iy0 + 3)
+            )
+            for cy0 in cand_ys:
+                cy1 = cy0 + ph
+                if cy0 < 0 or cy1 > h:
+                    continue
+                cur_slice = gray_full[cy0:cy1, px0:px1]
+                if cur_slice.shape != pgray.shape:
+                    continue
+                diff = cv2.absdiff(cur_slice, pgray)
+                # Strict pixel gate: even a single added period/comma (>4 changed pixels)
+                # forces a fresh Rec pass so punctuation/typos are never frozen.
+                if float(diff.mean()) < 2.0 and int(np.count_nonzero(diff > 32)) <= 4:
+                    return (px0, cy0, px1, cy1, cur_slice.copy(), ptxt, psc)
+        return None
+
     def read(self, bgr: np.ndarray) -> list[OcrBox]:
-        """Run detection + East-Slavic recognition on a BGR crop."""
+        """Run detection + East-Slavic recognition on a BGR crop.
+
+        Pads the crop with a neutral border aligned up to a multiple of 32 so
+        DBNet never squishes tight subtitle boxes, and reuses recognition results
+        for detected lines whose underlying pixels have not changed since the
+        previous frame (stationary top lines and scrolled-up rolling lines).
+        """
         self.load()
-        res = self._ocr(bgr)
+        h, w = bgr.shape[:2]
+        if self._prev_shape != (h, w):
+            self._prev_lines.clear()
+            self._prev_shape = (h, w)
+
+        pad = 28
+        pad_b = pad + (32 - (h + 2 * pad) % 32) % 32
+        pad_r = pad + (32 - (w + 2 * pad) % 32) % 32
+        padded = cv2.copyMakeBorder(
+            bgr, pad, pad_b, pad, pad_r, cv2.BORDER_CONSTANT, value=(40, 40, 40)
+        )
+
+        ocr = self._ocr
+        if self._map_boxes is not None and hasattr(ocr, "detect_and_crop") and hasattr(ocr, "recognize_txt"):
+            ori_img = ocr.load_img(padded)
+            img, op_record = ocr.preprocess_img(ori_img)
+            try:
+                cropped_list, det_res = ocr.detect_and_crop(img, op_record)
+            except Exception:  # noqa: BLE001
+                cropped_list, det_res = [], None
+            if not cropped_list or det_res is None or det_res.boxes is None:
+                self._prev_lines.clear()
+                return []
+
+            boxes = self._map_boxes(det_res.boxes, op_record, padded.shape[0], padded.shape[1])
+            gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+            n = len(cropped_list)
+            txts: list[str] = [""] * n
+            scores: list[float] = [0.0] * n
+            raw_coords: list[tuple[float, float, float, float]] = []
+            miss_idx: list[int] = []
+            miss_meta: list[tuple[int, int, int, int]] = []
+            miss_crops: list[np.ndarray] = []
+            next_cache: list[tuple[int, int, int, int, np.ndarray, str, float] | None] = [None] * n
+
+            for idx, poly in enumerate(boxes):
+                arr = np.asarray(poly, dtype=np.float32)
+                x0 = max(0.0, float(arr[:, 0].min()) - pad)
+                y0 = max(0.0, float(arr[:, 1].min()) - pad)
+                x1 = min(float(w), float(arr[:, 0].max()) - pad)
+                y1 = min(float(h), float(arr[:, 1].max()) - pad)
+                raw_coords.append((x0, y0, x1, y1))
+
+                ix0, iy0 = max(0, int(round(x0))), max(0, int(round(y0)))
+                ix1, iy1 = min(w, int(round(x1))), min(h, int(round(y1)))
+                if ix1 - ix0 < 4 or iy1 - iy0 < 4:
+                    continue
+
+                hit = self._match_cached_line(gray_full, ix0, iy0, ix1, iy1)
+                if hit is not None:
+                    txts[idx] = hit[5]
+                    scores[idx] = hit[6]
+                    next_cache[idx] = hit
+                else:
+                    miss_idx.append(idx)
+                    miss_meta.append((ix0, iy0, ix1, iy1))
+                    miss_crops.append(cropped_list[idx])
+
+            if miss_crops:
+                try:
+                    rec_res = ocr.recognize_txt(miss_crops)
+                    for idx, (ix0, iy0, ix1, iy1), r_tx, r_sc in zip(
+                        miss_idx, miss_meta, rec_res.txts, rec_res.scores
+                    ):
+                        t_str = str(r_tx)
+                        s_val = float(r_sc)
+                        txts[idx] = t_str
+                        scores[idx] = s_val
+                        next_cache[idx] = (
+                            ix0,
+                            iy0,
+                            ix1,
+                            iy1,
+                            gray_full[iy0:iy1, ix0:ix1].copy(),
+                            t_str,
+                            s_val,
+                        )
+                except Exception:  # noqa: BLE001
+                    self._prev_lines.clear()
+                    return []
+
+            self._prev_lines = [entry for entry in next_cache if entry is not None][-8:]
+
+            out: list[OcrBox] = []
+            for (x0, y0, x1, y1), tx, sc in zip(raw_coords, txts, scores):
+                score = float(sc)
+                text = tx.strip()
+                if not text or score < self.min_score or x1 <= x0 or y1 <= y0:
+                    continue
+                if (
+                    len(text) == 1
+                    and score < 0.65
+                    and not text.isdigit()
+                    and text not in {"—", "-"}
+                ):
+                    continue
+                out.append(OcrBox(x0=x0, y0=y0, x1=x1, y1=y1, text=text, score=score))
+            return out
+
+        res = ocr(padded)
         boxes = getattr(res, "boxes", None)
         txts = getattr(res, "txts", None)
         scores = getattr(res, "scores", None)
         if boxes is None or txts is None or scores is None:
             return []
 
-        out: list[OcrBox] = []
+        out = []
         for poly, tx, sc in zip(boxes, txts, scores):
             score = float(sc)
             text = str(tx).strip()
             if not text or score < self.min_score:
                 continue
+            if (
+                len(text) == 1
+                and score < 0.65
+                and not text.isdigit()
+                and text not in {"—", "-"}
+            ):
+                continue
             arr = np.asarray(poly, dtype=np.float32)
+            x0 = max(0.0, float(arr[:, 0].min()) - pad)
+            y0 = max(0.0, float(arr[:, 1].min()) - pad)
+            x1 = min(float(w), float(arr[:, 0].max()) - pad)
+            y1 = min(float(h), float(arr[:, 1].max()) - pad)
+            if x1 <= x0 or y1 <= y0:
+                continue
             out.append(
                 OcrBox(
-                    x0=float(arr[:, 0].min()),
-                    y0=float(arr[:, 1].min()),
-                    x1=float(arr[:, 0].max()),
-                    y1=float(arr[:, 1].max()),
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
                     text=text,
                     score=score,
                 )

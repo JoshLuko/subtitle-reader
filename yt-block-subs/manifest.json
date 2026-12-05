@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "YouTube Block Subtitles",
+  "version": "1.0.0",
+  "description": "Converts YouTube auto-generated word-by-word scrolling captions into clean static blocks.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "js": ["block_subs.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}

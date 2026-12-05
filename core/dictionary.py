@@ -21,6 +21,7 @@ from .rules import RU_PREFIXES, get_morph, is_known_russian, lemmatize
 
 
 RU_WORD_RE = re.compile(r"[А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)*")
+_VALID_SINGLE_RU = frozenset("абвжикосуя")
 
 
 def default_data_dir() -> str:
@@ -138,6 +139,63 @@ class PersonalDictionary:
                     "WHERE lemma = ?",
                     (lem, lem),
                 )
+
+            # One-time v2 self-healing migration for legacy mis-lemmatized words
+            # (e.g. ладно->ладный, суть->быть, вайб->вайба, т->так, е->быть)
+            u_ver = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if u_ver < 2:
+                touched_fams: set[str] = set()
+                for word, old_lem in db.execute(
+                    "SELECT word, lemma FROM words WHERE lemma IS NOT NULL"
+                ).fetchall():
+                    if len(word) == 1 and word not in _VALID_SINGLE_RU:
+                        db.execute("DELETE FROM words WHERE word = ?", (word,))
+                        touched_fams.add(old_lem)
+                        continue
+                    new_lem = lemmatize(word)
+                    if new_lem and new_lem != old_lem:
+                        old_known_row = db.execute(
+                            "SELECT known FROM families WHERE lemma = ?", (old_lem,)
+                        ).fetchone()
+                        inherit_known = (
+                            int(old_known_row[0])
+                            if old_known_row and old_lem not in ("быть", "так", "дать", "стоить")
+                            else 0
+                        )
+                        db.execute("UPDATE words SET lemma = ? WHERE word = ?", (new_lem, word))
+                        db.execute(
+                            "INSERT OR IGNORE INTO families(lemma, known, tally) VALUES(?, ?, 0)",
+                            (new_lem, inherit_known),
+                        )
+                        touched_fams.add(old_lem)
+                        touched_fams.add(new_lem)
+
+                for (flem,) in db.execute("SELECT lemma FROM families").fetchall():
+                    if len(flem) == 1 and flem not in _VALID_SINGLE_RU:
+                        db.execute("DELETE FROM forms WHERE lemma = ?", (flem,))
+                        db.execute("DELETE FROM families WHERE lemma = ? AND known = 0", (flem,))
+
+                for flem in touched_fams:
+                    db.execute(
+                        "UPDATE families SET tally = "
+                        "(SELECT COALESCE(SUM(count), 0) FROM words WHERE lemma = ?) "
+                        "WHERE lemma = ?",
+                        (flem, flem),
+                    )
+                    row = db.execute(
+                        "SELECT tally, known FROM families WHERE lemma = ?", (flem,)
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    if row[0] <= 0 and not row[1]:
+                        db.execute("DELETE FROM forms WHERE lemma = ?", (flem,))
+                        db.execute("DELETE FROM families WHERE lemma = ?", (flem,))
+                    else:
+                        db.execute("DELETE FROM forms WHERE lemma = ?", (flem,))
+                        self._store_forms_locked(flem)
+
+                db.execute("PRAGMA user_version = 2")
+
             db.commit()
 
     def _warm_caches(self) -> None:
@@ -175,10 +233,19 @@ class PersonalDictionary:
             if len(partner) <= len(low):
                 return partner
 
+        lem_g = self.glossary.lookup(low)
         for pref in RU_PREFIXES:
-            if low.startswith(pref) and len(low) - len(pref) >= 4:
+            if low.startswith(pref) and len(low) - len(pref) >= 5:
                 base = low[len(pref) :]
-                if base in self._known_cache:
+                if base not in self._known_cache:
+                    continue
+                base_g = self.glossary.lookup(base)
+                if base_g is None:
+                    continue
+                if pref == "не":
+                    if lem_g is None or lem_g.pos == base_g.pos:
+                        return base
+                elif base_g.pos == "v" and (lem_g is None or lem_g.pos == "v"):
                     return base
         return ""
 
@@ -188,7 +255,7 @@ class PersonalDictionary:
             return bool(self._known_cache.get(lemma.lower(), False))
 
     def _enrich(self, lemma: str, known: int, nforms: int, tally: int) -> FamilyRow:
-        g = self.glossary.lookup(lemma)
+        g = self.glossary.lookup_with_morph(lemma, get_morph())
         return FamilyRow(
             lemma=lemma,
             known=bool(known),
@@ -271,6 +338,8 @@ class PersonalDictionary:
         with self._lock:
             for w, n in counts.items():
                 if n <= 0:
+                    continue
+                if len(w) == 1 and w not in _VALID_SINGLE_RU:
                     continue
 
                 # Quarantine 1-off OCR garbage until seen >= QUARANTINE_PROMOTE_AT times
@@ -361,7 +430,7 @@ class PersonalDictionary:
                     if m is not None:
                         core = m.group(0).lower()
                         lem = self._word_to_lemma.get(core) or lemmatize(core)
-                        g = self.glossary.lookup(lem)
+                        g = self.glossary.lookup_with_morph(lem, get_morph())
                         row_tokens.append(
                             WordToken(
                                 surface=raw,

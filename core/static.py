@@ -18,12 +18,12 @@ from dataclasses import dataclass
 from .rules import edit_distance, fold_twins, is_known_russian, line_key
 
 
-STATIC_S = 8.0
-STATIC_PX = 12.0
-STATIC_SIMILAR = 0.22
+STATIC_S = 10.0
+STATIC_PX = 14.0
+STATIC_SIMILAR = 0.28
 LOCK_INSIDE = 0.65
-LOCK_RELEASE_S = 4.0
-TRACK_GRACE_S = 1.5
+LOCK_RELEASE_S = 8.0
+TRACK_GRACE_S = 7.0
 UNLOCK_SCORE = 0.65
 
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import queue
+import threading
 import time
 
 import numpy as np
@@ -20,15 +22,15 @@ from .gate import ChangeGate, guard_has_new_text
 from .ocr import OcrEngine
 from .region import RegionManager
 from .rules import (
-    classify_transition,
     clean_line,
     has_cyrillic,
     is_player_ui,
     known_word_ratio,
-    line_key,
     stitch_wrapped_hyphens,
 )
 from .static import OcrBox, StaticFilter
+from .static_mask import StaticPixelSuppressor
+from .stream import SubtitleStream
 
 
 log = logging.getLogger("russian_v3")
@@ -54,11 +56,16 @@ class AreaSnapshot:
 
 class PipelineWorker(QThread):
     transcript_ready = pyqtSignal(object)   # TranscriptEvent
+    dict_changed = pyqtSignal(list)         # lemmas flushed on silence/empty
     area_changed = pyqtSignal(object)       # AreaSnapshot
     status_changed = pyqtSignal(str)
 
-    CADENCE_MS = 50                         # 20 Hz cheap poll -> <=25ms avg reveal wait
-    CONFIRM_DELAY_S = 0.18                  # Fade-in tie-breaker confirm delay
+    CADENCE_MS = 50                         # 20 Hz cheap poll on mss -> <=25ms avg reveal wait
+    WAYLAND_EMPTY_SLEEP_MS = 90             # Calm idle wait when no subtitles are visible
+    WAYLAND_HELD_SLEEP_MS = 50              # Responsive wake when a steady subtitle changes
+    WAYLAND_ACTIVE_CADENCE_MS = 0           # Zero artificial delay while subtitles are actively streaming
+    SLOW_OCR_CONFIRM_MS = 450.0             # Skip marginal confirm re-reads on slow Pi frames
+    CONFIRM_DELAY_S = 0.14                  # Fast cleanup pass for initial messy frames
     CONFIRM_CONF_THR = 0.88
 
     def __init__(
@@ -75,17 +82,58 @@ class PipelineWorker(QThread):
         self.capture = ScreenCapture()
         self.gate = ChangeGate()
         self.static_filter = StaticFilter()
+        self.pixel_suppressor = StaticPixelSuppressor()
+        self.stream = SubtitleStream(dictionary.glossary)
 
         self._mutex = QMutex()
         self._running = False
         self._paused = False
-        self._last_text = ""
-        self._last_seen = 0.0
-        self._last_conf = 1.0
-        self._last_ratio = 0.0
         self._pending_confirm_at = 0.0
         self._prev_guard_mask: np.ndarray | None = None
+        self._pixel_rect: Rect | None = None
         self._last_area_sig: tuple | None = None
+        self._dict_q: queue.Queue[str | None] = queue.Queue()
+        self._dict_thread: threading.Thread | None = None
+
+    def _start_dict_writer(self) -> None:
+        if self._dict_thread is not None and self._dict_thread.is_alive():
+            return
+
+        def _loop() -> None:
+            while True:
+                item = self._dict_q.get()
+                if item is None:
+                    break
+                # Drain any queued batches together so SQLite commits stay lean
+                batch = [item]
+                while True:
+                    try:
+                        nxt = self._dict_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        self._dict_q.put(None)
+                        break
+                    batch.append(nxt)
+                try:
+                    changed = self.dictionary.add_from(" ".join(batch))
+                    if changed:
+                        self.dict_changed.emit(changed)
+                except Exception:  # noqa: BLE001
+                    log.exception("Async dictionary update failed")
+
+        self._dict_thread = threading.Thread(target=_loop, name="dict-writer", daemon=True)
+        self._dict_thread.start()
+
+    def _stop_dict_writer(self) -> None:
+        if self._dict_thread is not None and self._dict_thread.is_alive():
+            self._dict_q.put(None)
+            self._dict_thread.join(timeout=1.5)
+        self._dict_thread = None
+
+    def _enqueue_dict_words(self, words: list[str]) -> None:
+        if words:
+            self._dict_q.put(" ".join(words))
 
     # -- live controls (thread-safe) -----------------------------------------
     def set_paused(self, paused: bool) -> None:
@@ -94,10 +142,20 @@ class PipelineWorker(QThread):
     def stop(self) -> None:
         self._running = False
 
+    def clear_stream(self) -> None:
+        with QMutexLocker(self._mutex):
+            self.stream.reset()
+            self.gate.reset()
+            self.engine.reset_cache()
+
     def set_manual_rect(self, rect: Rect) -> Rect:
         with QMutexLocker(self._mutex):
             r = self.region_mgr.set_manual(rect)
             self.gate.reset()
+            self.engine.reset_cache()
+            self.capture.cancel_prefetch()
+            self.pixel_suppressor.reset()
+            self._pixel_rect = None
             self._prev_guard_mask = None
             return r
 
@@ -105,6 +163,10 @@ class PipelineWorker(QThread):
         with QMutexLocker(self._mutex):
             r = self.region_mgr.nudge(dx, dy)
             self.gate.reset()
+            self.engine.reset_cache()
+            self.capture.cancel_prefetch()
+            self.pixel_suppressor.reset()
+            self._pixel_rect = None
             self._prev_guard_mask = None
             return r
 
@@ -112,13 +174,18 @@ class PipelineWorker(QThread):
         with QMutexLocker(self._mutex):
             r = self.region_mgr.set_auto()
             self.gate.reset()
+            self.engine.reset_cache()
+            self.capture.cancel_prefetch()
             self.static_filter.reset()
+            self.pixel_suppressor.reset()
+            self._pixel_rect = None
             self._prev_guard_mask = None
             return r
 
     # -- main loop -----------------------------------------------------------
     def run(self) -> None:
         self._running = True
+        self._start_dict_writer()
         self.status_changed.emit("Loading PP-OCRv5 eslav & Russian glossary…")
         try:
             self.dictionary.glossary.ensure()
@@ -126,6 +193,7 @@ class PipelineWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             log.exception("Engine startup failed")
             self.status_changed.emit(f"Startup error: {exc}")
+            self._stop_dict_writer()
             return
 
         self.status_changed.emit(f"Ready ({self.engine.backend_name}) · Auto hotspot")
@@ -134,26 +202,38 @@ class PipelineWorker(QThread):
         while self._running:
             t0 = time.perf_counter()
             if self._paused:
-                self._sleep_rest(t0)
+                self.capture.cancel_prefetch()
+                QThread.msleep(150 if self.capture.is_wayland else self.CADENCE_MS)
                 continue
+            step_state = "empty"
             try:
-                self._step()
+                step_state = self._step()
             except Exception as exc:  # noqa: BLE001
                 log.exception("Pipeline step error")
                 self.status_changed.emit(f"Error: {exc}")
-                QThread.msleep(400)
-            self._sleep_rest(t0)
+                QThread.msleep(300)
+            self._sleep_rest(t0, step_state)
 
         self.capture.close()
+        self._stop_dict_writer()
         self.status_changed.emit("Stopped")
 
-    def _sleep_rest(self, t0: float) -> None:
-        rem = self.CADENCE_MS - (time.perf_counter() - t0) * 1000.0
+    def _sleep_rest(self, t0: float, step_state: str = "empty") -> None:
+        if self.capture.is_wayland:
+            if step_state == "empty":
+                QThread.msleep(self.WAYLAND_EMPTY_SLEEP_MS)
+                return
+            if step_state == "held":
+                QThread.msleep(self.WAYLAND_HELD_SLEEP_MS)
+                return
+            rem = self.WAYLAND_ACTIVE_CADENCE_MS - (time.perf_counter() - t0) * 1000.0
+        else:
+            rem = self.CADENCE_MS - (time.perf_counter() - t0) * 1000.0
         if rem > 1.0:
             QThread.msleep(int(rem))
 
     # -- single cycle --------------------------------------------------------
-    def _step(self) -> None:
+    def _step(self) -> str:
         now = time.monotonic()
         with QMutexLocker(self._mutex):
             plan = self.region_mgr.plan(now)
@@ -164,6 +244,10 @@ class PipelineWorker(QThread):
         ax = plan.active.x - plan.envelope.x
         ay = plan.active.y - plan.envelope.y
         active_raw = raw_env[ay : ay + plan.active.h, ax : ax + plan.active.w]
+
+        if self._pixel_rect != plan.active:
+            self.pixel_suppressor.reset()
+            self._pixel_rect = plan.active
 
         verdict = self.gate.evaluate(active_raw, now)
 
@@ -182,8 +266,10 @@ class PipelineWorker(QThread):
         # Check if a fade-in confirm retry is due
         confirm_due = bool(self._pending_confirm_at and now >= self._pending_confirm_at)
         if not verdict.should_ocr and not guard_triggered and not confirm_due:
-            self._publish_area(plan, [])
-            return
+            if verdict.reason == "empty":
+                self._flush_empty(now)
+            self._publish_area(plan, self.pixel_suppressor.locked_rects_screen(plan.active.x, plan.active.y))
+            return verdict.reason
 
         if confirm_due:
             self._pending_confirm_at = 0.0
@@ -196,7 +282,16 @@ class PipelineWorker(QThread):
             crop_raw = raw_env
 
         t_ocr = time.perf_counter()
-        bgr = self.capture.to_bgr(crop_raw)
+        raw_bgr = self.capture.to_bgr(crop_raw)
+        # Selectively dissolve exposed pixels inside confirmed static-logo patches only
+        bgr = (
+            self.pixel_suppressor.clean_for_ocr(raw_bgr, now)
+            if crop_rect == plan.active
+            else raw_bgr
+        )
+        # Overlap next Wayland grim capture with MNN inference so the next cycle has ~0ms grab wait!
+        if self.capture.is_wayland and plan.locked:
+            self.capture.prefetch(plan.envelope)
         boxes = self.engine.read(bgr)
 
         # If a detected box crowds top or side edges of hot zone, widen once this cycle
@@ -210,13 +305,24 @@ class PipelineWorker(QThread):
                 crop_rect = self.region_mgr.expanded_wide(crop_rect)
 
         if need_up or need_wide:
+            self.capture.cancel_prefetch()
             bgr = self.capture.to_bgr(self.capture.grab(crop_rect))
             boxes = self.engine.read(bgr)
 
         ocr_ms = (time.perf_counter() - t_ocr) * 1000.0
 
         # Filter static watermarks & logos in screen coordinates
-        kept, ignored_screen = self.static_filter.filter(boxes, crop_rect.x, crop_rect.y, now)
+        kept, box_ignored = self.static_filter.filter(boxes, crop_rect.x, crop_rect.y, now)
+        # Hand newly confirmed static text boxes to the surgical pixel suppressor so DBNet
+        # won't merge them with adjacent subtitles on future frames
+        if box_ignored and crop_rect == plan.active:
+            local_locks = [
+                (sx - plan.active.x, sy - plan.active.y, sx - plan.active.x + sw, sy - plan.active.y + sh)
+                for sx, sy, sw, sh in box_ignored
+            ]
+            self.pixel_suppressor.register_boxes(raw_bgr, local_locks, now)
+        pixel_ignored = self.pixel_suppressor.locked_rects_screen(plan.active.x, plan.active.y)
+        ignored_screen = list(dict.fromkeys(list(box_ignored) + pixel_ignored))
 
         # Filter outlier glyph heights once subtitle line height is learned
         with QMutexLocker(self._mutex):
@@ -234,20 +340,22 @@ class PipelineWorker(QThread):
 
         if not rows:
             self.gate.accept(verdict.edges, had_text=False, now=now)
-            return
+            self._flush_empty(now)
+            return "empty"
 
         cleaned_rows: list[str] = []
         used_scores: list[float] = []
         for row in rows:
             joined = " ".join(b.text for b in row)
-            cl = clean_line(joined, self.dictionary.glossary)
+            cl = clean_line(joined, self.dictionary.glossary, cyr_hint=True)
             if cl and not is_player_ui(cl):
                 cleaned_rows.append(cl)
                 used_scores.extend(b.score for b in row)
 
         if not cleaned_rows:
             self.gate.accept(verdict.edges, had_text=False, now=now)
-            return
+            self._flush_empty(now)
+            return "empty"
 
         text = stitch_wrapped_hyphens("\n".join(cleaned_rows))
         min_conf = min(used_scores) if used_scores else 1.0
@@ -255,46 +363,17 @@ class PipelineWorker(QThread):
 
         self.gate.accept(verdict.edges, had_text=True, now=now)
 
-        # If this was a fade-in confirm read, only replace if dictionary quality improved
-        if confirm_due and not verdict.should_ocr and not guard_triggered:
-            if (
-                line_key(text) != line_key(self._last_text)
-                and (ratio > self._last_ratio + 0.05 or (ratio >= self._last_ratio and min_conf > self._last_conf + 0.05))
-            ):
-                changed = self.dictionary.add_from(text, self._last_text)
-                tokens = self.dictionary.tokenize_for_transcript(text)
-                self._last_text = text
-                self._last_conf = min_conf
-                self._last_ratio = ratio
-                self._last_seen = now
-                self.transcript_ready.emit(
-                    TranscriptEvent("replace", text, tokens, changed, ocr_ms)
-                )
-            return
+        updates = self.stream.feed(text, min_conf, ratio, now)
+        if not updates:
+            return "held"
 
-        action, out_text, delta_base = classify_transition(
-            self._last_text,
-            text,
-            now - self._last_seen,
-            min_conf,
-            prev_conf=self._last_conf,
-            prev_ratio=self._last_ratio,
-            new_ratio=ratio,
-        )
-        if action == "same":
-            self._last_seen = now
-            return
-
-        changed = self.dictionary.add_from(out_text, delta_base)
-        tokens = self.dictionary.tokenize_for_transcript(out_text)
-
-        self._last_text = text
-        self._last_seen = now
-        self._last_conf = min_conf
-        self._last_ratio = ratio
-
-        # Skip redundant confirm retry when every word is already a clean dictionary hit
-        if (ratio < 1.0 and ratio < 0.90) or (ratio < 1.0 and min_conf < self.CONFIRM_CONF_THR) or min_conf < 0.75:
+        # Only schedule a follow-up confirm pass when OCR is actually uncertain
+        # (never waste a 2nd OCR pass on 95%+ confident reads containing proper nouns).
+        if ocr_ms > self.SLOW_OCR_CONFIRM_MS:
+            need_confirm = (ratio < 0.70) or (min_conf < 0.72)
+        else:
+            need_confirm = (min_conf < 0.75) or (min_conf < 0.85 and ratio < 0.90) or (ratio < 0.70)
+        if need_confirm:
             self._pending_confirm_at = now + self.CONFIRM_DELAY_S
 
         mode_str = (
@@ -305,10 +384,30 @@ class PipelineWorker(QThread):
         self.status_changed.emit(
             f"{mode_str} · {ocr_ms:.0f} ms · {plan_after.active.w}×{plan_after.active.h}"
         )
-        log.info("LINE[%s %.0fms conf=%.2f ratio=%.2f] %s", action, ocr_ms, min_conf, ratio, out_text.replace("\n", " / "))
-        self.transcript_ready.emit(
-            TranscriptEvent(action, out_text, tokens, changed, ocr_ms)
-        )
+        for u in updates:
+            # SQLite writes + pymorphy3 lexeme expansion run asynchronously so UI stays instant
+            if u.new_dict_words:
+                self._enqueue_dict_words(u.new_dict_words)
+            if u.action == "dict_only":
+                continue
+            tokens = self.dictionary.tokenize_for_transcript(u.text)
+            log.info(
+                "LINE[%s %.0fms conf=%.2f ratio=%.2f] %s",
+                u.action,
+                ocr_ms,
+                min_conf,
+                ratio,
+                u.text.replace("\n", " / "),
+            )
+            self.transcript_ready.emit(
+                TranscriptEvent(u.action, u.text, tokens, [], ocr_ms)
+            )
+        return "ocr"
+
+    def _flush_empty(self, now: float) -> None:
+        flushed = self.stream.on_empty(now)
+        if flushed:
+            self._enqueue_dict_words(flushed)
 
     @staticmethod
     def _group_rows(
