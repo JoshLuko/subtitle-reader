@@ -59,8 +59,9 @@ class InterlinearTranscript(QAbstractScrollArea):
     word_clicked = pyqtSignal(str)  # lemma
     line_copied = pyqtSignal(str)   # copied single subtitle entry
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, lang: str = "ru"):
         super().__init__(parent)
+        self._lang = lang
         self.setFrameShape(QAbstractScrollArea.NoFrame)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -70,6 +71,10 @@ class InterlinearTranscript(QAbstractScrollArea):
 
         self._word_font = QFont(_FONT_FAMILY, 18)
         self._gloss_font = QFont(_FONT_FAMILY, 10)
+        if hasattr(self._word_font, "setFamilies"):
+            fams = ["Segoe UI", "DejaVu Sans", "Droid Sans Fallback", "Noto Sans CJK SC"]
+            self._word_font.setFamilies(fams)
+            self._gloss_font.setFamilies(fams)
         self._word_fm = QFontMetrics(self._word_font)
         self._gloss_fm = QFontMetrics(self._gloss_font)
 
@@ -80,6 +85,10 @@ class InterlinearTranscript(QAbstractScrollArea):
         self._hovered_lemma = ""
 
     # -- public API ----------------------------------------------------------
+    def set_language(self, lang: str) -> None:
+        self._lang = lang
+        self._hovered_lemma = ""
+        self.clear()
     def set_interlinear(self, enabled: bool) -> None:
         enabled = bool(enabled)
         if enabled == self._interlinear:
@@ -176,33 +185,53 @@ class InterlinearTranscript(QAbstractScrollArea):
             if r_idx > 0:
                 y += ROW_GAP_INTERLINEAR if inter else ROW_GAP_PLAIN
             x = PAD_X
-            line_has_gloss = False
+            line_extra_h = 0
             line_start_idx = len(placed)
+            is_zh = self._lang == "zh"
 
-            for tok in row:
+            for t_idx, tok in enumerate(row):
+                show_pinyin = inter and is_zh and tok.is_russian and (not tok.known) and bool(tok.accented)
                 show_gloss = inter and tok.is_russian and (not tok.known) and bool(tok.short_gloss)
                 word_w = self._word_fm.horizontalAdvance(tok.surface)
+                py_w = self._gloss_fm.horizontalAdvance(tok.accented) if show_pinyin else 0
                 gloss_w = self._gloss_fm.horizontalAdvance(tok.short_gloss) if show_gloss else 0
-                cell_w = max(word_w, gloss_w)
+                cell_w = max(word_w, py_w, gloss_w)
+
+                extra_h = 0
+                if show_pinyin:
+                    extra_h += GLOSS_GAP + g_h
+                if show_gloss:
+                    extra_h += GLOSS_GAP + g_h
 
                 if x > PAD_X and (x + cell_w) > usable_right:
                     # Wrap to next visual line
-                    line_h = w_h + (GLOSS_GAP + g_h if line_has_gloss else 0)
+                    line_h = w_h + line_extra_h
                     y += line_h + (ROW_GAP_INTERLINEAR if inter else ROW_GAP_PLAIN)
                     x = PAD_X
-                    line_has_gloss = False
+                    line_extra_h = 0
                     line_start_idx = len(placed)
 
-                if show_gloss:
-                    line_has_gloss = True
-                cell_h = w_h + (GLOSS_GAP + g_h if show_gloss else 0)
+                if extra_h > line_extra_h:
+                    line_extra_h = extra_h
+                cell_h = w_h + extra_h
                 placed.append(_PlacedWord(QRect(x, y, cell_w, cell_h), tok))
-                x += cell_w + WORD_GAP
+                if (
+                    is_zh
+                    and not inter
+                    and tok.surface
+                    and "\u4e00" <= tok.surface[-1] <= "\u9fff"
+                    and (t_idx + 1 < len(row))
+                    and row[t_idx + 1].surface
+                    and "\u4e00" <= row[t_idx + 1].surface[0] <= "\u9fff"
+                ):
+                    gap = 2
+                else:
+                    gap = WORD_GAP
+                x += cell_w + gap
 
             # Advance y by the visual line's actual height
             if len(placed) > line_start_idx:
-                line_h = w_h + (GLOSS_GAP + g_h if line_has_gloss else 0)
-                y += line_h
+                y += w_h + line_extra_h
             else:
                 y += w_h
 
@@ -243,13 +272,20 @@ class InterlinearTranscript(QAbstractScrollArea):
         p.fillRect(self.viewport().rect(), QColor("#101318"))
 
         if not self._layouts:
-            p.setFont(QFont(_FONT_FAMILY, 13))
+            f = QFont(_FONT_FAMILY, 13)
+            if hasattr(f, "setFamilies"):
+                f.setFamilies(["Segoe UI", "DejaVu Sans", "Droid Sans Fallback"])
+            p.setFont(f)
             p.setPen(QColor("#5b6676"))
+            waiting_msg = (
+                "Waiting for Mandarin Chinese subtitles…\n"
+                if self._lang == "zh"
+                else "Waiting for Russian subtitles…\n"
+            )
             p.drawText(
                 self.viewport().rect().adjusted(24, 24, -24, -24),
                 Qt.AlignTop | Qt.AlignLeft,
-                "Waiting for Russian subtitles…\n"
-                "Click Show area to verify or adjust the targeting zone.",
+                waiting_msg + "Click Show area to verify or adjust the targeting zone.",
             )
             return
 
@@ -258,7 +294,9 @@ class InterlinearTranscript(QAbstractScrollArea):
         w_ascent = self._word_fm.ascent()
         w_h = self._word_fm.height()
         g_ascent = self._gloss_fm.ascent()
+        g_h = self._gloss_fm.height()
         inter = self._interlinear
+        is_zh = self._lang == "zh"
 
         for lay in self._layouts:
             if lay.top + lay.height < scroll_y:
@@ -271,14 +309,14 @@ class InterlinearTranscript(QAbstractScrollArea):
                 rx = pw.rect.x()
                 ry = pw.rect.y() - scroll_y
 
-                # Subtle highlight under hovered Russian word
+                # Subtle highlight under hovered target-language word
                 if tok.is_russian and tok.lemma and tok.lemma == self._hovered_lemma:
                     p.fillRect(
                         QRect(rx - 3, ry - 1, pw.rect.width() + 6, pw.rect.height() + 2),
                         QColor(80, 145, 210, 34),
                     )
 
-                # Main Russian/English word
+                # Main word
                 p.setFont(self._word_font)
                 if not tok.is_russian:
                     p.setPen(QColor("#b8c4d4"))
@@ -288,11 +326,18 @@ class InterlinearTranscript(QAbstractScrollArea):
                     p.setPen(QColor("#f5d98e") if inter else QColor("#eef3fa"))
                 p.drawText(rx, ry + w_ascent, tok.surface)
 
-                # Interlinear gloss directly below Unknown Russian words
-                if inter and tok.is_russian and (not tok.known) and tok.short_gloss:
-                    p.setFont(self._gloss_font)
-                    p.setPen(QColor("#7db4e0"))
-                    p.drawText(rx, ry + w_h + GLOSS_GAP + g_ascent, tok.short_gloss)
+                # Interlinear Pinyin + English gloss directly below Unknown words
+                if inter and tok.is_russian and (not tok.known):
+                    sub_y = ry + w_h + GLOSS_GAP
+                    if is_zh and tok.accented:
+                        p.setFont(self._gloss_font)
+                        p.setPen(QColor("#9fd3c7"))
+                        p.drawText(rx, sub_y + g_ascent, tok.accented)
+                        sub_y += g_h + GLOSS_GAP
+                    if tok.short_gloss:
+                        p.setFont(self._gloss_font)
+                        p.setPen(QColor("#7db4e0"))
+                        p.drawText(rx, sub_y + g_ascent, tok.short_gloss)
 
     # -- mouse interaction (click to toggle Known, hover for full gloss) -----
     def _hit_test(self, pos: QPoint) -> WordToken | None:
@@ -314,7 +359,11 @@ class InterlinearTranscript(QAbstractScrollArea):
                 self.viewport().setCursor(Qt.PointingHandCursor)
                 self.viewport().update()
             status = "Known (click to mark Unknown)" if tok.known else "Unknown (click to mark Known)"
-            parts = [f"<b>{tok.accented or tok.lemma}</b>"]
+            if self._lang == "zh" and tok.accented:
+                head = f"<b>{tok.lemma}</b> · {tok.accented}"
+            else:
+                head = f"<b>{tok.accented or tok.lemma}</b>"
+            parts = [head]
             if tok.full_gloss:
                 parts.append(tok.full_gloss)
             if tok.prefix_base:

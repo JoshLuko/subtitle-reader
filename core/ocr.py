@@ -12,6 +12,7 @@ stage lighting does not drop half-lit subtitle words or clip first letters.
 
 from __future__ import annotations
 
+import math
 import os
 import platform
 
@@ -19,6 +20,7 @@ import cv2
 import numpy as np
 
 from .static import OcrBox
+from .style import box_style
 
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,12 +66,58 @@ def _prefer_mnn() -> bool:
         return False
 
 
+def _poly_geometry(poly) -> tuple[float, float, float, float, float, float]:
+    """Return (x0, y0, x1, y1, font_h, tilt_deg) in unpadded coords from a 4-pt DBNet quad."""
+    arr = np.asarray(poly, dtype=np.float32)
+    x0 = float(arr[:, 0].min())
+    y0 = float(arr[:, 1].min())
+    x1 = float(arr[:, 0].max())
+    y1 = float(arr[:, 1].max())
+    if arr.shape == (4, 2):
+        # RapidOCR order: [top-left, top-right, bottom-right, bottom-left]
+        hl = float(math.hypot(arr[3, 0] - arr[0, 0], arr[3, 1] - arr[0, 1]))
+        hr = float(math.hypot(arr[2, 0] - arr[1, 0], arr[2, 1] - arr[1, 1]))
+        font_h = 0.5 * (hl + hr)
+        dx = float((arr[1, 0] - arr[0, 0]) + (arr[2, 0] - arr[3, 0]))
+        dy = float((arr[1, 1] - arr[0, 1]) + (arr[2, 1] - arr[3, 1]))
+        tilt_deg = math.degrees(math.atan2(abs(dy), max(1e-3, abs(dx))))
+    else:
+        font_h = max(0.0, y1 - y0)
+        tilt_deg = 0.0
+    return x0, y0, x1, y1, font_h, tilt_deg
+
+
+def _measure_ink_height(
+    gray_full: np.ndarray, ix0: int, iy0: int, ix1: int, iy1: int, fallback_h: float
+) -> float:
+    """Measure true vertical glyph-ink span inside a box, immune to DBNet unclip padding."""
+    patch = gray_full[iy0:iy1, ix0:ix1]
+    ph, pw = patch.shape[:2]
+    if ph < 8 or pw < 6:
+        return fallback_h
+    row_grad = np.abs(np.diff(patch.astype(np.int16), axis=1))
+    row_edges = (row_grad > 42).sum(axis=1)
+    # Subtract top/bottom border background edges (e.g. a vertical background line)
+    base = int(min(row_edges[0], row_edges[-1]))
+    net = np.maximum(0, row_edges - base)
+    peak = int(net.max())
+    if peak < 3:
+        return fallback_h
+    active = np.flatnonzero(net >= max(2, int(round(peak * 0.20))))
+    if active.size < 4:
+        return fallback_h
+    # Trust the measured glyph span: detector boxes around captions with a solid
+    # background can be ~3x the text height, so the box is never a valid substitute.
+    return float(active[-1] - active[0] + 1)
+
+
 class OcrEngine:
     """Lazy-loaded RapidOCR PP-OCRv5 eslav engine with pixel-verified line caching."""
 
-    def __init__(self, model_dir: str = DEFAULT_MODEL_DIR, min_score: float = 0.48):
+    def __init__(self, model_dir: str = DEFAULT_MODEL_DIR, min_score: float = 0.48, lang: str = "ru"):
         self.model_dir = model_dir
         self.min_score = min_score
+        self.lang = lang
         self._ocr = None
         self._map_boxes = None
         self.backend_name = "unloaded"
@@ -106,7 +154,7 @@ class OcrEngine:
             "Det.box_thresh": 0.45,
             "Det.unclip_ratio": 1.65,
             "Rec.engine_type": engine_type,
-            "Rec.lang_type": LangRec.ESLAV,
+            "Rec.lang_type": LangRec.CH if self.lang == "zh" else LangRec.ESLAV,
             "Rec.ocr_version": OCRVersion.PPOCRV5,
             "Rec.model_type": ModelType.MOBILE,
         }
@@ -225,24 +273,25 @@ class OcrEngine:
             n = len(cropped_list)
             txts: list[str] = [""] * n
             scores: list[float] = [0.0] * n
-            raw_coords: list[tuple[float, float, float, float]] = []
+            raw_coords: list[tuple[float, float, float, float, float, float]] = []
             miss_idx: list[int] = []
             miss_meta: list[tuple[int, int, int, int]] = []
             miss_crops: list[np.ndarray] = []
             next_cache: list[tuple[int, int, int, int, np.ndarray, str, float] | None] = [None] * n
 
             for idx, poly in enumerate(boxes):
-                arr = np.asarray(poly, dtype=np.float32)
-                x0 = max(0.0, float(arr[:, 0].min()) - pad)
-                y0 = max(0.0, float(arr[:, 1].min()) - pad)
-                x1 = min(float(w), float(arr[:, 0].max()) - pad)
-                y1 = min(float(h), float(arr[:, 1].max()) - pad)
-                raw_coords.append((x0, y0, x1, y1))
-
+                px0, py0, px1, py1, font_h, tilt_deg = _poly_geometry(poly)
+                x0 = max(0.0, px0 - pad)
+                y0 = max(0.0, py0 - pad)
+                x1 = min(float(w), px1 - pad)
+                y1 = min(float(h), py1 - pad)
                 ix0, iy0 = max(0, int(round(x0))), max(0, int(round(y0)))
                 ix1, iy1 = min(w, int(round(x1))), min(h, int(round(y1)))
                 if ix1 - ix0 < 4 or iy1 - iy0 < 4:
+                    raw_coords.append((x0, y0, x1, y1, font_h, tilt_deg))
                     continue
+                ink_h = _measure_ink_height(gray_full, ix0, iy0, ix1, iy1, font_h)
+                raw_coords.append((x0, y0, x1, y1, ink_h, tilt_deg))
 
                 hit = self._match_cached_line(gray_full, ix0, iy0, ix1, iy1)
                 if hit is not None:
@@ -280,7 +329,7 @@ class OcrEngine:
             self._prev_lines = [entry for entry in next_cache if entry is not None][-8:]
 
             out: list[OcrBox] = []
-            for (x0, y0, x1, y1), tx, sc in zip(raw_coords, txts, scores):
+            for (x0, y0, x1, y1, font_h, tilt_deg), tx, sc in zip(raw_coords, txts, scores):
                 score = float(sc)
                 text = tx.strip()
                 if not text or score < self.min_score or x1 <= x0 or y1 <= y0:
@@ -292,7 +341,27 @@ class OcrEngine:
                     and text not in {"—", "-"}
                 ):
                     continue
-                out.append(OcrBox(x0=x0, y0=y0, x1=x1, y1=y1, text=text, score=score))
+                st = box_style(
+                    bgr, max(0, int(round(x0))), max(0, int(round(y0))),
+                    min(w, int(round(x1))), min(h, int(round(y1))),
+                )
+                # Glyph-baseline tilt for alphabetic scripts; hanzi split into radicals
+                # with uneven bottoms, so Chinese keeps the DBNet quad angle.
+                if st.tilt is not None and self.lang != "zh":
+                    tilt_deg = st.tilt
+                out.append(
+                    OcrBox(
+                        x0=x0,
+                        y0=y0,
+                        x1=x1,
+                        y1=y1,
+                        text=text,
+                        score=score,
+                        font_h=font_h,
+                        tilt_deg=tilt_deg,
+                        style=st,
+                    )
+                )
             return out
 
         res = ocr(padded)
@@ -302,6 +371,7 @@ class OcrEngine:
         if boxes is None or txts is None or scores is None:
             return []
 
+        gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         out = []
         for poly, tx, sc in zip(boxes, txts, scores):
             score = float(sc)
@@ -315,13 +385,19 @@ class OcrEngine:
                 and text not in {"—", "-"}
             ):
                 continue
-            arr = np.asarray(poly, dtype=np.float32)
-            x0 = max(0.0, float(arr[:, 0].min()) - pad)
-            y0 = max(0.0, float(arr[:, 1].min()) - pad)
-            x1 = min(float(w), float(arr[:, 0].max()) - pad)
-            y1 = min(float(h), float(arr[:, 1].max()) - pad)
+            px0, py0, px1, py1, font_h, tilt_deg = _poly_geometry(poly)
+            x0 = max(0.0, px0 - pad)
+            y0 = max(0.0, py0 - pad)
+            x1 = min(float(w), px1 - pad)
+            y1 = min(float(h), py1 - pad)
             if x1 <= x0 or y1 <= y0:
                 continue
+            ix0, iy0 = max(0, int(round(x0))), max(0, int(round(y0)))
+            ix1, iy1 = min(w, int(round(x1))), min(h, int(round(y1)))
+            ink_h = _measure_ink_height(gray_full, ix0, iy0, ix1, iy1, font_h)
+            st = box_style(bgr, ix0, iy0, ix1, iy1)
+            if st.tilt is not None and self.lang != "zh":
+                tilt_deg = st.tilt
             out.append(
                 OcrBox(
                     x0=x0,
@@ -330,6 +406,9 @@ class OcrEngine:
                     y1=y1,
                     text=text,
                     score=score,
+                    font_h=ink_h,
+                    tilt_deg=tilt_deg,
+                    style=st,
                 )
             )
         return out

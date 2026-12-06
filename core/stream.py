@@ -27,9 +27,9 @@ from .glossary import Glossary, fold_yo, shared_glossary
 from .rules import edit_distance, fold_twins, is_known_russian
 
 
-_ALNUM_RE = re.compile(r"[А-Яа-яЁёA-Za-z0-9]+")
+_ALNUM_RE = re.compile(r"[А-Яа-яЁёA-Za-z0-9\u4e00-\u9fff]+")
 _ALPHA_RE = re.compile(r"[А-Яа-яЁёA-Za-z]+")
-_SENTENCE_END_RE = re.compile(r"[.!?…][»\"')]*$")
+_SENTENCE_END_RE = re.compile(r"[.!?…。！？][»\"'」』）)]*$")
 
 
 def _word_key(surface: str) -> str:
@@ -98,24 +98,22 @@ class SubtitleStream:
 
     WINDOW_WORDS = 28          # Active rolling memory for fuzzy alignment
     EMPTY_RESET_S = 1.0        # Blank screen this long commits & resets ("Who's on First")
-    SILENCE_BREAK_S = 2.8      # Time gap between updates that encourages a fresh paragraph
     PARA_SOFT_WORDS = 22       # Split after sentence-end punctuation past this length
     PARA_HARD_WORDS = 42       # Hard cap so unpunctuated speech still breaks cleanly
 
-    def __init__(self, glossary: Glossary | None = None):
+    def __init__(self, glossary: Glossary | None = None, lang: str = "ru"):
+        self.lang = lang
         self.glossary = glossary or shared_glossary()
         self._para: list[_StreamWord] = []
         self._recent_committed: deque[str] = deque(maxlen=self.WINDOW_WORDS)
         self._has_live_ui_entry = False
         self._empty_since: float | None = None
-        self._last_obs_at: float = 0.0
 
     def reset(self) -> None:
         self._para.clear()
         self._recent_committed.clear()
         self._has_live_ui_entry = False
         self._empty_since = None
-        self._last_obs_at = 0.0
 
     # -- public lifecycle ----------------------------------------------------
     def on_empty(self, now: float) -> list[str]:
@@ -156,45 +154,71 @@ class SubtitleStream:
 
         obs: list[_StreamWord] = []
         for row_idx, row in enumerate(text.split("\n")):
-            row_toks = row.split()
+            if self.lang == "zh" and hasattr(self.glossary, "tokenize_words"):
+                row_toks = self._zh_tokens(row)
+            else:
+                row_toks = row.split()
             first_kept_in_row = True
             for tok in row_toks:
                 k = _word_key(tok)
+                if self.lang == "zh" and k and hasattr(self.glossary, "fold_chars"):
+                    k = self.glossary.fold_chars(k)
                 if not (k or tok in {">>", "[__]", "[музыка]"}):
                     continue
+                if self.lang == "zh":
+                    tok_known = (
+                        any(c.isdigit() for c in tok)
+                        or (hasattr(self.glossary, "has_word") and self.glossary.has_word(tok))
+                        or self.glossary.is_english(tok)
+                    )
+                else:
+                    tok_known = _is_known_token(tok, self.glossary)
                 obs.append(
                     _StreamWord(
                         surface=tok,
                         key=k,
                         conf=conf,
-                        known=_is_known_token(tok, self.glossary),
-                        line_break_before=(row_idx > 0 and first_kept_in_row),
+                        known=tok_known,
+                        line_break_before=first_kept_in_row,
                     )
                 )
                 first_kept_in_row = False
         if not obs:
             return []
 
-        since_s = (now - self._last_obs_at) if self._last_obs_at else 999.0
-        self._last_obs_at = now
+        # Alignment runs on keyed words only: marker tokens (`>>`, `[__]`, `[музыка]`)
+        # have an empty key, can never match, and would make a line fail to align with
+        # itself. They stay in `_para` / `obs` (and the transcript); `pmap` / `omap`
+        # translate keyed positions back to full-list positions.
+        omap = [j for j, w in enumerate(obs) if w.key]
+        if not omap:
+            return []
+        obs_keyed = [obs[j] for j in omap]
 
-        # Build combined rolling reference window: recent committed keys + active draft
-        ref_committed = list(self._recent_committed)
-        ref_keys = ref_committed + [w.key for w in self._para]
-        if len(ref_keys) > self.WINDOW_WORDS:
-            trim = len(ref_keys) - self.WINDOW_WORDS
-            ref_keys = ref_keys[trim:]
-            para_offset_in_ref = max(0, len(ref_committed) - trim)
-            para_start_idx = max(0, trim - len(ref_committed))
-        else:
-            para_offset_in_ref = len(ref_committed)
-            para_start_idx = 0
+        def _aligned():
+            pm = [i for i, w in enumerate(self._para) if w.key]
+            # Build combined rolling reference window: recent committed keys + active draft
+            ref_committed = list(self._recent_committed)
+            rk = ref_committed + [self._para[i].key for i in pm]
+            if len(rk) > self.WINDOW_WORDS:
+                trim = len(rk) - self.WINDOW_WORDS
+                rk = rk[trim:]
+                off = max(0, len(ref_committed) - trim)
+                start = max(0, trim - len(ref_committed))
+            else:
+                off = len(ref_committed)
+                start = 0
+            al = self._align_tail(rk, obs_keyed, para_len=len(pm)) if rk else None
+            return al, pm, off, start
 
-        # If we have a reference window, run fuzzy semi-global tail alignment
-        alignment = self._align_tail(ref_keys, obs) if ref_keys else None
+        # Fuzzy semi-global tail alignment against the reference window
+        alignment, pmap, para_offset_in_ref, para_start_idx = _aligned()
+
 
         if alignment is not None:
-            matched_pairs, obs_consumed = alignment
+            keyed_pairs, keyed_consumed = alignment
+            matched_pairs = [(r, omap[o]) for r, o in keyed_pairs]
+            obs_consumed = omap[keyed_consumed - 1] + 1 if keyed_consumed > 0 else 0
             changed_draft = False
 
             # 1. Self-heal a messy low-confidence tail span in `_para` when a cleaner frame
@@ -208,8 +232,8 @@ class SubtitleStream:
                 and first_r >= para_offset_in_ref
                 and last_r >= para_offset_in_ref
             ):
-                p_first = para_start_idx + (first_r - para_offset_in_ref)
-                p_last = para_start_idx + (last_r - para_offset_in_ref)
+                p_first = pmap[para_start_idx + (first_r - para_offset_in_ref)]
+                p_last = pmap[para_start_idx + (last_r - para_offset_in_ref)]
                 if 0 <= p_first < p_last < len(self._para):
                     old_span = self._para[p_first : p_last + 1]
                     new_span = obs[first_o : last_o + 1]
@@ -223,8 +247,6 @@ class SubtitleStream:
                         and [w.surface for w in old_span] != [w.surface for w in new_span]
                     ):
                         old_counted = {w.key for w in old_span if w.counted}
-                        if new_span and old_span:
-                            new_span[0].line_break_before = old_span[0].line_break_before
                         for w in new_span:
                             if w.key in old_counted:
                                 w.counted = True
@@ -239,7 +261,7 @@ class SubtitleStream:
                 tail_floor = max(0, len(self._para) - 4)
                 for r_idx, o_idx in matched_pairs:
                     if r_idx >= para_offset_in_ref:
-                        p_idx = para_start_idx + (r_idx - para_offset_in_ref)
+                        p_idx = pmap[para_start_idx + (r_idx - para_offset_in_ref)]
                         if tail_floor <= p_idx < len(self._para):
                             if self._maybe_upgrade(
                                 self._para[p_idx],
@@ -248,7 +270,19 @@ class SubtitleStream:
                             ):
                                 changed_draft = True
 
-            # 2. Append ONLY genuinely novel words strictly past the matched prefix
+            # 3. Screen rows are the authority for line breaks: every matched word in
+            #    the live draft takes its "starts a screen line" mark from this frame.
+            if not spliced:
+                for r_idx, o_idx in matched_pairs:
+                    if r_idx >= para_offset_in_ref:
+                        p_idx = pmap[para_start_idx + (r_idx - para_offset_in_ref)]
+                        if 0 < p_idx < len(self._para):
+                            lb = obs[o_idx].line_break_before
+                            if self._para[p_idx].line_break_before != lb:
+                                self._para[p_idx].line_break_before = lb
+                                changed_draft = True
+
+            # 4. Append ONLY genuinely novel words strictly past the matched prefix
             novel = obs[obs_consumed:]
             if novel:
                 # Filter out single-char low-confidence trailing noise before appending
@@ -276,6 +310,9 @@ class SubtitleStream:
             flushed = self._flush_all_dict_words()
             if flushed:
                 updates.append(StreamUpdate("dict_only", "", flushed))
+            # Repeat window = the entry just finished only (rolling captions re-show the
+            # previous line; anything older that re-appears is a real repeat / rewind).
+            self._recent_committed.clear()
             for w in self._para:
                 if w.key:
                     self._recent_committed.append(w.key)
@@ -293,6 +330,7 @@ class SubtitleStream:
         self,
         ref_keys: list[str],
         obs: list[_StreamWord],
+        para_len: int = 0,
     ) -> tuple[list[tuple[int, int]], int] | None:
         """Semi-global DP matching a suffix/subrange of `ref_keys` to a prefix of `obs`.
 
@@ -320,6 +358,8 @@ class SubtitleStream:
                 dp[i][1] = -1.2  # 1 clipped leading word in obs
             if n >= 2:
                 dp[i][2] = -2.6  # 2 clipped leading words in obs
+            if n >= 3 and self.lang == "zh":
+                dp[i][3] = -4.0  # 3 junk leading tokens (stray glyphs / graphic text) in obs
 
         for i in range(1, m + 1):
             rk = ref_keys[i - 1]
@@ -392,14 +432,17 @@ class SubtitleStream:
 
         # Guard against coincidental 1-word overlap between two unrelated block subtitles
         # (e.g. "Это возможно." followed by "Возможно, мы подождем...").
-        # Require >= 2 matched words totaling >= 6 chars, unless the entire reference itself
-        # is just 1 word long (e.g. a 1-word draft growing into a full line).
+        # Require >= 2 matched words totaling >= 6 chars (or >= 2 CJK chars in zh),
+        # unless the active draft itself is just 1 word long.
+        min_chars = 2 if self.lang == "zh" else 6
         n_matched = len(pairs)
         if n_matched == 1:
             r0, o0 = pairs[0]
-            if not (m == 1 and r0 == 0 and o0 == 0 and matched_chars >= 3):
+            single_draft = (para_len == 1 or m == 1) and r0 == m - 1 and o0 == 0
+            exact_single_repeat = single_draft and n == 1 and ref_keys[r0] == obs_keys[o0]
+            if not (exact_single_repeat or (single_draft and matched_chars >= (1 if self.lang == "zh" else 3))):
                 return None
-        elif matched_chars < 6:
+        elif matched_chars < min_chars:
             return None
 
         # For full-obs containment strictly BEFORE the end of ref (mid-sentence echo like
@@ -411,6 +454,16 @@ class SubtitleStream:
         # If obs had leading unaligned words (skip > 0), demand stronger anchor
         # so an unrelated sentence sharing one common word doesn't falsely align.
         first_obs = pairs[0][1]
+        # Chinese: a few stray leading tokens (一, 小, 2, a card's 優勝獎) glued onto an
+        # otherwise strongly matching line must not split it into a new entry.
+        if (
+            self.lang == "zh"
+            and 1 <= first_obs <= 3
+            and n_matched >= 2
+            and matched_chars >= 3
+            and n_matched >= 0.6 * (n - first_obs)   # the rest of the line, not 2 shared words
+        ):
+            return pairs, ej
         if first_obs >= 2 and (n_matched < 3 or matched_chars < 9):
             return None
         if first_obs == 1 and (n_matched < 2 or matched_chars < 7):
@@ -488,6 +541,7 @@ class SubtitleStream:
         tail = self._para[split_at:]
 
         head_dict: list[str] = []
+        self._recent_committed.clear()
         for w in head:
             if not w.counted and (w.known or w.seen_frames >= 2):
                 w.counted = True
@@ -515,12 +569,14 @@ class SubtitleStream:
         n = len(self._para)
         if n < self.PARA_SOFT_WORDS:
             return None
-        # Prefer splitting right after the last sentence-ending punctuation with >= 10 words before it
-        for idx in range(n - 1, 9, -1):
-            if _SENTENCE_END_RE.search(self._para[idx].surface):
-                return idx + 1
+        # Split only where a screen line starts, so one on-screen line never spans two
+        # entries. Prefer a line start right after sentence-ending punctuation.
+        starts = [i for i in range(10, n) if self._para[i].line_break_before]
+        for idx in reversed(starts):
+            if _SENTENCE_END_RE.search(self._para[idx - 1].surface):
+                return idx
         if n >= self.PARA_HARD_WORDS:
-            return n - 4
+            return starts[-1] if starts else n - 4
         return None
 
     def _harvest_stable_dict_words(self) -> list[str]:
@@ -550,14 +606,37 @@ class SubtitleStream:
                 out.append(w.surface)
         return out
 
-    @staticmethod
-    def _render_words(words: list[_StreamWord]) -> str:
+    def _render_words(self, words: list[_StreamWord]) -> str:
         if not words:
             return ""
         parts = [words[0].surface]
-        for w in words[1:]:
-            parts.append(("\n" if w.line_break_before else " ") + w.surface)
+        for prev, w in zip(words, words[1:]):
+            if w.line_break_before:
+                sep = "\n"
+            elif self.lang == "zh" and (
+                ("\u4e00" <= prev.surface[-1] <= "\u9fff")
+                or ("\u4e00" <= w.surface[0] <= "\u9fff")
+            ):
+                sep = ""
+            else:
+                sep = " "
+            parts.append(sep + w.surface)
         return "".join(parts)
+
+    def _zh_tokens(self, row: str) -> list[str]:
+        """Segment a Chinese row on its traditional/variant-folded form (so 發呆 and
+        發獃 segment the same way) but return the surfaces as actually read."""
+        if not hasattr(self.glossary, "fold_chars"):
+            return self.glossary.tokenize_words(row)
+        folded = self.glossary.fold_chars(row)
+        out: list[str] = []
+        i = 0
+        for tok in self.glossary.tokenize_words(folded):
+            while i < len(row) and row[i].isspace():
+                i += 1
+            out.append(row[i : i + len(tok)])
+            i += len(tok)
+        return out
 
     def _render_para(self) -> str:
         return self._render_words(self._para)

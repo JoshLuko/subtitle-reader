@@ -5,6 +5,7 @@ and expandable inflected-form counts.
 from __future__ import annotations
 
 import bisect
+import unicodedata
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
@@ -73,6 +74,9 @@ class DictionaryPanel(QWidget):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.tree.setColumnWidth(0, 28)
 
+        self.setStyleSheet(
+            'QWidget { font-family:"Segoe UI", "DejaVu Sans", "Droid Sans Fallback", sans-serif; }'
+        )
         self.tree.setStyleSheet(
             "QTreeWidget { background:#141920; border:1px solid #2b3440;"
             " border-radius:6px; font-size:14px; }"
@@ -102,6 +106,12 @@ class DictionaryPanel(QWidget):
         lines.append(f"Forms: {fam.nforms} · Seen: {fam.tally}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _fold_accents(s: str) -> str:
+        return "".join(
+            c for c in unicodedata.normalize("NFD", s.lower()) if unicodedata.category(c) != "Mn"
+        )
+
     def _matches_filter(self, it: QTreeWidgetItem) -> bool:
         known = bool(it.data(0, Qt.UserRole))
         if not (self.show_known if known else self.show_unknown):
@@ -112,7 +122,10 @@ class DictionaryPanel(QWidget):
             return True
         lemma = (it.data(1, Qt.UserRole) or "").lower()
         text = it.text(1).lower()
-        return self._query in lemma or self._query in text
+        if self._query in lemma or self._query in text:
+            return True
+        q_bare = self._fold_accents(self._query).replace(" ", "")
+        return bool(q_bare) and q_bare in self._fold_accents(text).replace(" ", "")
 
     def _make(self, fam: FamilyRow) -> QTreeWidgetItem:
         it = QTreeWidgetItem(["", "", ""])
@@ -138,17 +151,32 @@ class DictionaryPanel(QWidget):
         it.setToolTip(2, tip)
         it.setHidden(not self._matches_filter(it))
 
+    def set_dictionary(self, dictionary) -> None:
+        self.d = dictionary
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self._query = ""
+        self._build()
+
     def _build(self) -> None:
-        fams = self.d.families()
-        items = []
-        for fam in fams:
-            it = self._make(fam)
-            self._items[fam.lemma] = it
-            items.append(it)
-        self._order = [f.lemma for f in fams]
-        self.tree.addTopLevelItems(items)
-        for it in items:
-            it.setHidden(not self._matches_filter(it))
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            self._items.clear()
+            self._order.clear()
+            fams = self.d.families()
+            items = []
+            for fam in fams:
+                it = self._make(fam)
+                self._items[fam.lemma] = it
+                items.append(it)
+            self._order = [(-f.tally, f.lemma) for f in fams]
+            self.tree.addTopLevelItems(items)
+            for it in items:
+                it.setHidden(not self._matches_filter(it))
+        finally:
+            self.tree.setUpdatesEnabled(True)
 
     def _fill_children(self, it: QTreeWidgetItem) -> None:
         lemma = it.data(1, Qt.UserRole)
@@ -180,10 +208,11 @@ class DictionaryPanel(QWidget):
             if fam is None:
                 continue
             it = self._items.get(lem)
+            sort_key = (-fam.tally, lem)
             if it is None:
                 it = self._make(fam)
-                idx = bisect.bisect_left(self._order, lem)
-                self._order.insert(idx, lem)
+                idx = bisect.bisect_left(self._order, sort_key)
+                self._order.insert(idx, sort_key)
                 self._items[lem] = it
                 self.tree.insertTopLevelItem(idx, it)
                 self._paint(it, fam)

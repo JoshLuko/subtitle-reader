@@ -70,7 +70,7 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         tb = traceback.format_exc()
         _write_log(tb)
-        _show_error("Russian Subtitles v3 — error", tb)
+        _show_error("Subtitle Reader — error", tb)
         return 1
 
 

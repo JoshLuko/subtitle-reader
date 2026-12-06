@@ -1,4 +1,4 @@
-"""End-to-end verification tests for Russian Subtitles v3."""
+"""End-to-end verification tests for Subtitle Reader."""
 
 from __future__ import annotations
 
@@ -17,18 +17,16 @@ import numpy as np  # noqa: E402
 
 from core.capture import Rect  # noqa: E402
 from core.dictionary import PersonalDictionary  # noqa: E402
-from core.gate import ChangeGate, guard_has_new_text  # noqa: E402
+from core.gate import ChangeGate  # noqa: E402
 from core.glossary import shared_glossary  # noqa: E402
 from core.region import RegionManager  # noqa: E402
 from core.rules import (  # noqa: E402
-    classify_transition,
     clean_line,
     is_player_ui,
     known_word_ratio,
     stitch_wrapped_hyphens,
 )
-from core.static import OcrBox, StaticFilter  # noqa: E402
-from core.static_mask import StaticPixelSuppressor  # noqa: E402
+from core.static import OcrBox, StaticFilter, SubtitleProfile  # noqa: E402
 from core.stream import SubtitleStream  # noqa: E402
 
 
@@ -133,115 +131,22 @@ def test_deterministic_rules():
     print("  [OK] deterministic rules")
 
 
-def test_dedup_and_scroll():
-    # Exact / twin duplicate
-    act, _, _ = classify_transition("Привет мир", "Пpивет миp", 0.3, 0.95)
-    assert act == "same"
-    # Growing rolling caption -> replace
-    act, out, base = classify_transition("Я хочу сказать", "Я хочу сказать тебе правду", 0.4, 0.95)
-    assert act == "replace" and out == "Я хочу сказать тебе правду" and base == "Я хочу сказать"
-    # 2-line rolling caption scrolling up -> only novel bottom line emitted!
-    act, out, _ = classify_transition(
-        "Первая строка текста\nВторая строка текста",
-        "Вторая строка текста\nТретья новая строка",
-        0.8,
-        0.95,
-    )
-    assert act == "scroll" and out == "Третья новая строка", f"Got: {(act, out)}"
-
-    # Standup dedup regressions: short subset, multi-word subset, fade-out ghost, superset recovery
-    assert classify_transition("Там ВЫ", "ВЫ", 0.4, 0.91, prev_conf=0.65)[0] == "same"
-    assert (
-        classify_transition("они и вообще мы жили в\nменя", "они вообще\nменя", 1.0, 0.99, prev_conf=0.88)[0]
-        == "same"
-    )
-    assert (
-        classify_transition(
-            "Ты должен всё время чувствовать\nнебольшое её присутствие.",
-            "Ты должен время чувствовать\nнебольшое её присутствие.",
-            1.2,
-            0.65,
-            prev_conf=0.96,
-            prev_ratio=1.0,
-            new_ratio=0.86,
-        )[0]
-        == "same"
-    )
-    act, out, _ = classify_transition(
-        "меня Мама\nне знаю, где проходили такие тусовки.",
-        "меня мама банкир, отец шахтёр. И я даже\nне знаю, где проходили такие тусовки.",
-        1.6,
-        0.75,
-        prev_conf=0.86,
-    )
-    assert act == "replace" and "шахтёр" in out, f"Got: {(act, out)}"
-    # Word-level rolling scroll overlap (YouTube word-by-word captions)
-    act, out, _ = classify_transition(
-        "Поэтому мы просим Бога встретиться с нами в нашей\nнесовершенности и даровать",
-        "несовершенности и даровать нам Свою милость.",
-        0.9,
-        0.98,
-    )
-    assert act == "scroll" and out == "нам Свою милость.", f"Got: {(act, out)}"
-    act, out, _ = classify_transition(
-        "любовь и милосердие Господа.",
-        "бовы и милосердие Господа.\nСледующий этап",
-        0.6,
-        0.95,
-    )
-    assert act == "scroll" and out == "Следующий этап", f"Got: {(act, out)}"
-    # Never overwrite a clean line with a low-confidence garbled frame
-    act, _, _ = classify_transition(
-        "Господи, помилуй. Lord, have mercy.\nГосподи, помилуй.",
-        "Ogu, nOMu Lord, have mercy.\nГосподи, помилуй. Ты",
-        0.5,
-        0.69,
-        prev_conf=0.96,
-        prev_ratio=1.0,
-        new_ratio=0.75,
-    )
-    assert act == "same", f"Garbled read overwrote clean line: {act}"
-    print("  [OK] dedup, fade-out ghost guard, superset recovery & scroll overlap")
-
-
 def test_hotspot_and_manual_controls():
     mon = Rect(0, 0, 1920, 1080)
     with tempfile.TemporaryDirectory() as td:
         mgr = RegionManager(mon, settings_path=os.path.join(td, "settings.json"))
-        p0 = mgr.plan(1.0)
-        assert not p0.locked and not p0.manual
+        assert mgr.current_rect is not None
 
-        # Feed 3 confirmed Cyrillic hits -> locks tight hotspot + upper guard
-        env = p0.envelope
-        for i in range(3):
-            mgr.observe(env, [(400.0, env.h - 90.0, 1300.0, env.h - 52.0)], now=2.0 + i)
-
-        p1 = mgr.plan(6.0)
-        assert p1.locked and not p1.manual
-        assert p1.active.h < env.h
-        assert p1.upper_guard is not None
-        assert p1.upper_guard.y + p1.upper_guard.h == p1.active.y
-
-        # 3-line burst crowding top edge expands upward
-        assert mgr.crowds_top([(100.0, 4.0, 500.0, 40.0)])
-        up = mgr.expanded_up(p1.active)
-        assert up.y < p1.active.y and up.h > p1.active.h
-
-        # Manual 15px D-pad nudge & persistence
-        r_before = mgr.current_rect
+        # Explicit X/Y/W/H set & 15px D-pad nudge
+        applied = mgr.set_manual(Rect(100, 880, 1600, 140))
+        assert applied == Rect(100, 880, 1600, 140)
         r_nudged = mgr.nudge(15, -15)
-        assert mgr.manual
-        assert r_nudged.x == r_before.x + 15 and r_nudged.y == r_before.y - 15
-        assert r_nudged.w == r_before.w and r_nudged.h == r_before.h
+        assert r_nudged == Rect(115, 865, 1600, 140)
 
-        # Re-open from settings.json restores manual rect
+        # Re-open from settings.json restores exact shared rect
         mgr2 = RegionManager(mon, settings_path=os.path.join(td, "settings.json"))
-        assert mgr2.manual and mgr2.current_rect == r_nudged
-
-        # Auto reset
-        mgr2.set_auto()
-        assert not mgr2.manual and not mgr2.plan(10.0).locked
-    print("  [OK] adaptive hotspot + guard strip + 15px D-pad")
+        assert mgr2.current_rect == r_nudged
+    print("  [OK] fixed X/Y/W/H targeting box + 15px D-pad persistence")
 
 
 def test_change_gate_and_static():
@@ -278,65 +183,149 @@ def test_change_gate_and_static():
     v3 = gate.evaluate(img2, now=2.2)
     assert v3.should_ocr
 
-    # Textured background with NO subtitle (had_text=False) followed by a new subtitle in center
-    # MUST fire immediately (must not deadlock on one-way recall!)
-    bg_only = np.zeros((120, 800, 4), dtype=np.uint8)
+    # Textured background with NO subtitle (had_text=False) followed by:
+    #   a) identical/panning non-text scene shapes -> stays asleep (NO blank-read burst!)
+    #   b) a real subtitle appearing in center -> fires immediately!
+    bg_only = np.zeros((125, 1800, 4), dtype=np.uint8)
+    bg_only[:, 300:420, :3] = 210
+    bg_only[25:105, 1100:1260, :3] = 90
+    assert not gate.evaluate(bg_only, now=2.8).should_ocr, "Scene pillars falsely triggered blank OCR!"
+
+    tex_bg = np.zeros((120, 800, 4), dtype=np.uint8)
     for x in range(20, 140, 16):
-        bg_only[10:110, x : x + 8, :3] = 180
-    v_bg0 = gate.evaluate(bg_only, now=3.0)
-    gate.accept(v_bg0.edges, had_text=False, now=3.0)
-    bg_plus_sub = bg_only.copy()
+        tex_bg[10:110, x : x + 8, :3] = 180
+    v_bg0 = gate.evaluate(tex_bg, now=3.0)
+    gate.accept(v_bg0.edges, had_text=False, now=3.0, strokes=v_bg0.strokes, frame_shape=(120, 800))
+    # Subsequent frames of that same rejected texture must NOT fire a 2nd blank/rejected read!
+    assert not gate.evaluate(tex_bg, now=3.2).should_ocr
+    assert not gate.evaluate(tex_bg, now=15.0).should_ocr
+
+    bg_plus_sub = tex_bg.copy()
     for x in range(250, 620, 20):
         bg_plus_sub[40:80, x : x + 10, :3] = 255
-    v_sub = gate.evaluate(bg_plus_sub, now=3.1)
+    v_sub = gate.evaluate(bg_plus_sub, now=15.1)
     assert v_sub.should_ocr, "New subtitle on textured had_text=False background was missed!"
 
-    # Upper guard strip burst detection
-    g_empty = np.zeros((60, 800, 4), dtype=np.uint8)
-    trig0, mask0 = guard_has_new_text(g_empty, None)
-    assert not trig0
-    g_text = np.zeros((60, 800, 4), dtype=np.uint8)
-    for x in range(120, 500, 22):
-        g_text[12:48, x : x + 10, :3] = 255
-    trig1, _ = guard_has_new_text(g_text, mask0)
-    assert trig1
+    # Short 140px subtitle ('我爸') inside wide 1800x125 box with heavy background motion beside it:
+    #   - Stays held (even 1 hour later, zero blind refresh!)
+    #   - Wakes up immediately ("grew") when rolling words append to the right!
+    wide_f1 = np.zeros((125, 1800, 4), dtype=np.uint8)
+    for x in range(820, 950, 14):
+        wide_f1[45:85, x : x + 6, :3] = 255
+    vw1 = gate.evaluate(wide_f1, now=20.0)
+    assert vw1.should_ocr
+    gate.accept(
+        vw1.edges,
+        had_text=True,
+        now=20.0,
+        strokes=vw1.strokes,
+        text_rects=[(815, 42, 955, 88)],
+        frame_shape=(125, 1800),
+    )
+    wide_pan = wide_f1.copy()
+    wide_pan[:, 100:500, :3] = 190
+    wide_pan[15:115, 1200:1680, :3] = 140
+    vw_pan = gate.evaluate(wide_pan, now=3620.0)
+    assert not vw_pan.should_ocr and vw_pan.reason == "held", f"Wide background pan or timer fired: {vw_pan}"
 
-    # Static logo suppressor (>10s locks, differing text at score>=0.65 unlocks; real Russian sentences never lock)
+    wide_grow = wide_pan.copy()
+    for x in range(980, 1180, 14):
+        wide_grow[45:85, x : x + 6, :3] = 255
+    vw_grow = gate.evaluate(wide_grow, now=3620.3)
+    assert vw_grow.should_ocr and vw_grow.reason == "grew"
+
+    # True ink height measurement ignores uneven DBNet unclip padding (78px padded 2-char vs 46px 14-char)
+    from core.ocr import _measure_ink_height
+    canvas = np.zeros((120, 900), dtype=np.uint8)
+    for x in range(60, 130, 12):
+        canvas[42:78, x : x + 5] = 250  # 36px true glyph ink inside a 78px-tall padded box!
+    for x in range(200, 760, 12):
+        canvas[42:78, x : x + 5] = 250  # 36px true glyph ink inside a 46px-tall tight box!
+    h_short = _measure_ink_height(canvas, 50, 20, 140, 98, fallback_h=78.0)
+    h_long = _measure_ink_height(canvas, 195, 37, 770, 83, fallback_h=46.0)
+    assert abs(h_short - 36.0) <= 2.0 and abs(h_long - 36.0) <= 2.0, f"ink_h mismatch: {h_short} vs {h_long}"
+
+    # Pure text-identity StaticFilter: zero spatial no-look zones!
     sf = StaticFilter()
     logo = OcrBox(10, 10, 120, 40, "CHANNEL1", 0.92)
-    kept, locks = sf.filter([logo], 0, 0, now=0.0)
-    assert len(kept) == 1 and not locks
-    kept, locks = sf.filter([logo], 0, 0, now=10.5)
-    assert len(kept) == 0 and len(locks) == 1
-    sub = OcrBox(12, 12, 118, 38, "Настоящий текст", 0.70)
-    kept, locks = sf.filter([sub], 0, 0, now=11.0)
-    assert len(kept) == 1 and len(locks) == 0
-    # Paused multi-word Russian sentence stays >12s without ever locking!
+    assert len(sf.filter([logo], 0, 0, now=0.0)) == 1
+    assert len(sf.filter([logo], 0, 0, now=10.5)) == 0
+    # Even a low-score 1-word subtitle on the EXACT SAME PIXELS passes immediately on frame 1!
+    short_sub = OcrBox(12, 12, 65, 38, "Да", 0.50)
+    assert len(sf.filter([short_sub], 0, 0, now=10.6)) == 1, "Static lock interfered with new subtitle!"
+    # While the static logo string itself stays suppressed
+    assert len(sf.filter([logo], 0, 0, now=10.7)) == 0
+
+    # Paused multi-word & 2-word Russian subtitles stay >12s without ever locking!
     paused = OcrBox(100, 20, 600, 60, "Это настоящий русский текст на экране", 0.95)
     sf.filter([paused], 0, 0, now=12.0)
-    kept, locks = sf.filter([paused], 0, 0, now=25.0)
-    assert len(kept) == 1 and len(locks) == 0
+    assert len(sf.filter([paused], 0, 0, now=25.0)) == 1
+    two_w = OcrBox(100, 20, 420, 60, "ГОВОРИТ ПО-ИСПАНСКИ", 0.97)
+    sf.filter([two_w], 0, 0, now=26.0)
+    assert len(sf.filter([two_w], 0, 0, now=40.0)) == 1
 
-    # Surgical text-guided OpenCV pixel suppressor:
-    #   Only acts on confirmed static-text boxes, dissolves exposed logo pixels,
-    #   and leaves overlapping subtitles 100% untouched!
-    ps = StaticPixelSuppressor()
-    base = np.full((120, 800, 3), 240, dtype=np.uint8)
-    base[20:80, 40:160] = (200, 80, 20)
-    base[35:65, 55:145] = (255, 255, 255)
-    assert not ps.locked_rects_screen(0, 0)  # zero blind locks!
+    # Recurring non-subtitle text overwritten by different text in between resets its track!
+    tag = OcrBox(100, 20, 300, 60, "XYZTAG", 0.95)
+    other = OcrBox(100, 20, 300, 60, "ДРУГОЙ", 0.95)
+    sf.filter([tag], 0, 0, now=50.0)
+    sf.filter([other], 0, 0, now=54.0)
+    assert len(sf.filter([tag], 0, 0, now=61.0)) == 1, "Track survived intervening different text!"
 
-    ps.register_boxes(base, [(40, 20, 160, 80)], now=10.0)
-    assert len(ps.locked_rects_screen(0, 0)) == 1
+    # Voter-gated ±15% Mode-Height SubtitleProfile:
+    # 1. Flood of 12 cardioid/beamforming chart ticks BEFORE any subtitle NEVER locks the mode!
+    prof = SubtitleProfile()
+    chart_noise = [
+        OcrBox(x * 50, 10, x * 50 + 40, 26, lbl, 0.95, font_h=16.0, tilt_deg=0.0)
+        for x, lbl in enumerate(
+            ["0 dB", "-3 dB", "-6 dB", "90°", "180°", "270°", "Cardioid", "1 kHz", "2 kHz", "4 kHz", "Polar", " Beam"]
+        )
+    ]
+    prof.filter(chart_noise)
+    assert prof.mode_height is None, "Chart labels hijacked mode_height!"
 
-    # Subtitle overlapping right half of the logo stays bright white while exposed left half dissolves
-    over = base.copy()
-    over[25:85, 100:500] = (25, 25, 25)
-    over[40:70, 110:480:14] = (255, 255, 255)
-    cleaned = ps.clean_for_ocr(over, now=11.0)
-    assert np.mean(np.abs(cleaned[20:80, 40:85].astype(float) - over[20:80, 40:85].astype(float))) > 15.0
-    assert cleaned[50, 110].min() >= 240, "Subtitle pixel drawn over locked logo was damaged!"
-    print(f"  [OK] change gate ({gate_ms:.2f}ms/frame), static filter & surgical pixel suppressor")
+    # 2. Three real Russian subtitle lines at ~34px lock mode_height ≈ 34px
+    for line, h in [
+        ("Это фазированная антенная решетка", 34.0),
+        ("Диаграмма направленности кардиоиды", 35.0),
+        ("Посмотрим на график усиления", 34.0),
+    ]:
+        prof.filter([OcrBox(200, 80, 900, 80 + h, line, 0.96, font_h=h, tilt_deg=0.4)])
+    assert prof.mode_height is not None and 33.5 <= prof.mode_height <= 35.0
+
+    # 3. Tight ±15% band ([28.9 .. 39.1]) + tilt check:
+    #    - Keeps 34px Russian subtitle AND 33px inline English ("Quad-RF") AND 32px short "Да"
+    #    - Drops 18px chart tick ("-3 dB"), 26px axis label ("Частота"), 43px slide header, & 8° tilted shirt text!
+    mixed_frame = [
+        OcrBox(220, 80, 640, 114, "Работает с устройством", 0.96, font_h=34.0, tilt_deg=0.3),
+        OcrBox(650, 81, 790, 114, "Quad-RF", 0.95, font_h=33.0, tilt_deg=0.5),
+        OcrBox(100, 20, 160, 38, "-3 dB", 0.98, font_h=18.0, tilt_deg=0.0),
+        OcrBox(400, 30, 520, 56, "Частота", 0.94, font_h=26.0, tilt_deg=0.0),
+        OcrBox(150, 5, 700, 48, " АКУСТИЧЕСКИЙ ЛУЧ ", 0.97, font_h=43.0, tilt_deg=0.0),
+        OcrBox(300, 60, 500, 94, "НАДПИСЬ НА ФУТБОЛКЕ", 0.93, font_h=34.0, tilt_deg=8.0),
+    ]
+    kept_texts = [b.text for b in prof.filter(mixed_frame)]
+    assert kept_texts == ["Работает с устройством", "Quad-RF"], f"Unexpected kept boxes: {kept_texts}"
+
+    # 4. Borderline wobble protection: repeated 28px reads near -15% floor NEVER snap 34px mode down!
+    for _ in range(8):
+        prof.filter([OcrBox(150, 80, 800, 108, "Короткая строка на границе", 0.96, font_h=28.0, tilt_deg=0.1)])
+    assert prof.mode_height is not None and 33.5 <= prof.mode_height <= 35.0, (
+        f"Borderline wobble hijacked mode_height: {prof.mode_height}"
+    )
+
+    # 5. Fullscreen toggle: 6 DISTINCT real sentences at >30% jump (52px) cleanly re-lock mode_height
+    fs_lines = [
+        "Теперь видео открыто на весь экран",
+        "Второе предложение после смены размера",
+        "Третья настоящая русская фраза тут",
+        "Четвертая строка большого размера текста",
+        "Пятое предложение для проверки режима",
+        "Шестая фраза завершает переход экрана",
+    ]
+    for fs_txt in fs_lines:
+        prof.filter([OcrBox(150, 80, 1100, 132, fs_txt, 0.97, font_h=52.0, tilt_deg=0.2)])
+    assert prof.mode_height is not None and 51.0 <= prof.mode_height <= 53.0
+    print(f"  [OK] change gate ({gate_ms:.2f}ms/frame), text-only static filter & ±15% mode-height profile")
 
 
 def test_dictionary_and_quarantine():
@@ -428,12 +417,194 @@ def test_ui_headless():
 
             # Toggle Known directly from transcript click
             win._on_transcript_word_clicked("привет")
-            assert d.is_known("привет") is True
+            assert win.dictionary.is_known("привет") is True
+            ru_count = win.dict_panel.tree.topLevelItemCount()
+            assert ru_count >= 4
+
+            # Override dict factories to isolated temp SQLite files so flips never touch real user DBs
+            ru_db_path = os.path.join(td, "dict.sqlite")
+            zh_db_path = os.path.join(td, "dict_zh.sqlite")
+            from core.zh.dictionary import ChineseDictionary
+            win._dict_factories = {
+                "ru": lambda: PersonalDictionary(db_path=ru_db_path),
+                "zh": lambda: ChineseDictionary(db_path=zh_db_path),
+            }
+
+            # Flip RU -> ZH: targeting box & all toolbar toggles stay 100% shared/unchanged,
+            # while dictionary & transcript are 100% isolated!
+            shared_rect_tuple = (
+                int(win.controls.ed_x.text()),
+                int(win.controls.ed_y.text()),
+                int(win.controls.ed_w.text()),
+                int(win.controls.ed_h.text()),
+            )
+            win.btn_known.setChecked(False)
+            stale_epoch = win._epoch
+            win.btn_lang.setChecked(True)
+            app.processEvents()
+            assert win.lang == "zh"
+            assert win.worker.region_mgr.current_rect.as_tuple() == shared_rect_tuple
+            assert (
+                int(win.controls.ed_x.text()),
+                int(win.controls.ed_y.text()),
+                int(win.controls.ed_w.text()),
+                int(win.controls.ed_h.text()),
+            ) == shared_rect_tuple
+            assert win.btn_area.isChecked() is True and not win.controls.isHidden()
+            assert win.btn_interlinear.isChecked() is True and win.transcript._interlinear is True
+            assert win.btn_known.isChecked() is False and win.dict_panel.show_known is False
+            assert not hasattr(win.controls, "btn_auto"), "Auto Hotspot button still exists!"
+            assert win.transcript._lang == "zh"
+            assert win.transcript.plain_text() == ""
+            assert win.dict_panel.tree.topLevelItemCount() == 0
+            assert len(win.dict_panel._items) == 0
+            assert win.dict_panel.counts() == (0, 0)
+
+            # Stale in-flight signals from the old Russian worker epoch MUST be dropped!
+            win._on_transcript_event(
+                TranscriptEvent("new", "Старый русский хвост", toks, ["привет"], 10.0),
+                epoch=stale_epoch,
+            )
+            win._on_dict_changed(["привет", "мир"], epoch=stale_epoch)
+            assert win.transcript.plain_text() == ""
+            assert win.dict_panel.tree.topLevelItemCount() == 0
+
+            # Add Chinese subtitle + verify stacked Pinyin + tone-folded search
+            zh_ch = win.dictionary.add_from("你好，朋友！")
+            zh_toks = win.dictionary.tokenize_for_transcript("你好，朋友！")
+            win._on_transcript_event(
+                TranscriptEvent("new", "你好，朋友！", zh_toks, zh_ch, 35.0),
+                epoch=win._epoch,
+            )
+            assert win.dict_panel.tree.topLevelItemCount() == 2
+            assert set(win.dict_panel._items.keys()) == {"你好", "朋友"}
+            win.dict_panel.search.setText("nihao")
+            assert not win.dict_panel._items["你好"].isHidden()
+            assert win.dict_panel._items["朋友"].isHidden()
+
+            # Nudge targeting box in ZH -> shared box carries straight back to RU!
+            win.controls.nudged.emit(0, -15)
+            zh_nudged_tuple = win.worker.region_mgr.current_rect.as_tuple()
+            assert zh_nudged_tuple[1] == shared_rect_tuple[1] - 15
+
+            # Rapid flip ZH -> RU -> ZH -> RU: zero duplicates, search cleared, shared rect & toggles preserved!
+            win.btn_lang.setChecked(False)
+            app.processEvents()
+            assert win.lang == "ru"
+            assert win.worker.region_mgr.current_rect.as_tuple() == zh_nudged_tuple
+            assert int(win.controls.ed_y.text()) == zh_nudged_tuple[1]
+            assert win.btn_known.isChecked() is False
+            assert win.dict_panel.search.text() == ""
+            assert win.dict_panel.tree.topLevelItemCount() == ru_count
+            assert "你好" not in win.dict_panel._items
+            assert "привет" in win.dict_panel._items
+
+            win.btn_lang.setChecked(True)
+            app.processEvents()
+            assert win.lang == "zh"
+            assert win.dict_panel.tree.topLevelItemCount() == 2
+            assert set(win.dict_panel._items.keys()) == {"你好", "朋友"}
+
+            win.btn_lang.setChecked(False)
+            app.processEvents()
+            assert win.lang == "ru"
+            assert win.dict_panel.tree.topLevelItemCount() == ru_count
+
+            # Collapsible diagnostics ticker: 0 Hz timer when collapsed, active only when open!
+            import logging
+            from core.worker import DiagEvent
+            assert win.diag_strip.isHidden() and not win.diag_strip._timer.isActive()
+            win.btn_diag.setChecked(True)
+            app.processEvents()
+            assert win.btn_diag.text() == "▾"
+            assert not win.diag_strip.isHidden() and win.diag_strip._timer.isActive()
+
+            # Verify worker._emit_diag writes synced diagnostics.log & emits exact char stacks
+            diag_records: list[str] = []
+
+            class _MemHandler(logging.Handler):
+                def emit(self, record):
+                    diag_records.append(self.format(record))
+
+            mh = _MemHandler()
+            mh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            dlog = logging.getLogger("russian_v3.diag")
+            dlog.setLevel(logging.INFO)
+            dlog.addHandler(mh)
+            try:
+                b_kept = OcrBox(100, 80, 320, 114, "你好 JOHN", 0.96, font_h=34.0)
+                b_rej = OcrBox(20, 10, 90, 28, "-3 dB 90", 0.91, font_h=18.0)
+                win.worker.lang = "zh"
+                win.worker._emit_diag(
+                    outcome="new",
+                    ocr_ms=185.0,
+                    started_mono=100.0,
+                    cleaned_rows=["你好 JOHN"],
+                    surviving_ids={id(b_kept)},
+                    all_boxes=[b_kept, b_rej],
+                    min_conf=0.96,
+                    ratio=1.0,
+                )
+                assert len(diag_records) == 1 and "tgt=2 lat=4 rej=6" in diag_records[0]
+            finally:
+                dlog.removeHandler(mh)
+
+            # Verify ticker card stack: [ms, tgt, lat, -rej, wait] + frozen gap + thousands-of-seconds live wait
+            t_base = time.monotonic()
+            win._on_diag_event(
+                DiagEvent("zh", "new", 229.0, 2, 4, 6, t_base - 4000.0, t_base - 3999.77, 34.0, "你好 JOHN", "-3dB(18px)"),
+                epoch=win._epoch,
+            )
+            win._on_diag_event(
+                DiagEvent("zh", "new", 310.0, 22, 0, 0, t_base - 3987.77, t_base - 3987.46, 34.0, "第二行字幕", ""),
+                epoch=win._epoch,
+            )
+            cards = list(win.diag_strip.tape._cards)
+            assert len(cards) == 2
+            assert (cards[0].ms_str, cards[0].tgt_str, cards[0].lat_str, cards[0].rej_str, cards[0].wait_str) == (
+                "229ms", "2", "4 lat", "-6 rej", "12s"
+            )
+            assert cards[1].ms_str == "310ms" and cards[1].tgt_str == "22" and cards[1].lat_str == "" and cards[1].rej_str == ""
+            assert cards[1].wait_str.endswith("s") and int(cards[1].wait_str[:-1]) >= 3985
+
+            # Consecutive blank reads stack onto ONE card (×N) until ANY non-blank read arrives!
+            for k in range(5):
+                win._on_diag_event(
+                    DiagEvent("zh", "blank", 80.0 + k, 0, 0, 0, t_base - 20.0 + k, t_base - 19.9 + k, 34.0, "", ""),
+                    epoch=win._epoch,
+                )
+            cards_b = list(win.diag_strip.tape._cards)
+            assert len(cards_b) == 3, f"Blank reads failed to stack: {len(cards_b)}"
+            assert cards_b[2].outcome == "blank" and cards_b[2].blank_hits == 5 and cards_b[2].lat_str == "×5"
+
+            # A rejected read (0 kept, >0 rej) breaks the blank streak onto its own card!
+            win._on_diag_event(
+                DiagEvent("zh", "rejected", 140.0, 0, 0, 4, t_base - 10.0, t_base - 9.86, 34.0, "", "AMTA(155px)"),
+                epoch=win._epoch,
+            )
+            # Followed by 2 more blanks -> stacks into a fresh ×2 card
+            win._on_diag_event(
+                DiagEvent("zh", "blank", 70.0, 0, 0, 0, t_base - 8.0, t_base - 7.93, 34.0, "", ""),
+                epoch=win._epoch,
+            )
+            win._on_diag_event(
+                DiagEvent("zh", "blank", 75.0, 0, 0, 0, t_base - 7.0, t_base - 6.92, 34.0, "", ""),
+                epoch=win._epoch,
+            )
+            cards_after = list(win.diag_strip.tape._cards)
+            assert len(cards_after) == 5
+            assert cards_after[2].lat_str == "×5" and cards_after[2].wait_str == "9.9s"
+            assert cards_after[3].outcome == "rejected" and cards_after[3].rej_str == "-4 rej"
+            assert cards_after[4].outcome == "blank" and cards_after[4].lat_str == "×2"
+
+            # Collapsing immediately stops the 1 Hz timer again
+            win.btn_diag.setChecked(False)
+            app.processEvents()
+            assert win.btn_diag.text() == "▸" and not win.diag_strip._timer.isActive()
         finally:
             win.close()
-            d.close()
             app.processEvents()
-    print("  [OK] headless Qt UI (interlinear, dictionary panel, X/Y/W/H + 15px D-pad)")
+    print("  [OK] headless Qt UI (interlinear, dictionary, RU<->ZH flips & lean ticker tape)")
 
 
 def test_subtitle_stream():
@@ -508,15 +679,89 @@ def test_subtitle_stream():
     push(13.0, 0.96, "Кто на первой базе?")
     assert len(entries) == before_n + 2, f"Repeated line after pause dropped: {entries}"
     assert entries[-1] == "Кто на первой базе?" and entries[-2] == "Кто на первой базе?"
+
+    # 3. Single-word subtitle after committed history must NEVER duplicate on confirm/refresh!
+    push(13.5, 0.96, "Первый кадр с несколькими словами.")
+    before_1w = len(entries)
+    push(14.0, 0.58, "АВТОМОИВТРИТРОТЕТАНСАИТОМОБИЛЬ")
+    push(14.15, 0.58, "АВТОМОИВТРИТРОТЕТАНСАИТОМОБИЛЬ")
+    push(14.30, 0.58, "АВТОМОИВТРИТРОТЕТАНСАИТОМОБИЛЬ")
+    assert len(entries) == before_1w + 1, f"Single-word subtitle duplicated: {entries[before_1w:]}"
     print("  [OK] rolling subtitle stream (zero duplicates, self-healing draft, Who's on First)")
 
 
+def test_chinese_mode():
+    from core.worker import PipelineWorker
+    from core.zh.dictionary import ChineseDictionary
+    from core.zh.glossary import shared_zh_glossary
+    from core.zh.rules import (
+        clean_zh_line,
+        has_cjk,
+        is_zh_player_ui,
+        known_zh_word_ratio,
+        looks_like_zh_subtitle,
+    )
+
+    g = shared_zh_glossary()
+    g.ensure()
+
+    # Surname junk filtered out in favor of real everyday meanings
+    zhang = g.lookup("张")
+    assert zhang is not None and "surname" not in zhang.short_gloss.lower(), f"Bad gloss: {zhang}"
+    wang = g.lookup("王")
+    assert wang is not None and "king" in wang.short_gloss.lower(), f"Bad gloss: {wang}"
+    nihao = g.lookup("你好")
+    assert nihao is not None and nihao.pinyin == "nǐ hǎo" and "hello" in nihao.short_gloss.lower()
+
+    # Traditional maps cleanly to Simplified
+    assert g.normalize("說話") == "说话"
+    assert g.segment_cjk_run("你好朋友") == ["你好", "朋友"]
+    assert has_cjk("你好") and not has_cjk("Привет")
+    assert clean_zh_line("  你好   世界  ") == "你好 世界"
+    assert known_zh_word_ratio("你好朋友", g) == 1.0
+    assert looks_like_zh_subtitle("你好朋友", g)
+    assert is_zh_player_ui("Show moreMore Posy 1.1K 1h ago")
+    assert is_zh_player_ui("抖音寶藏51 1d ago")
+    assert not is_zh_player_ui("你好，世界！")
+
+    # Distant browser sidebar boxes are excluded by _group_rows
+    sub_box = OcrBox(300, 100, 460, 136, "你好朋友", 0.96)
+    sidebar_en = OcrBox(1150, 102, 1450, 132, "Show more 1.1K 1h ago", 0.92)
+    rows_g, _ = PipelineWorker._group_rows([sub_box, sidebar_en], target_fn=has_cjk)
+    assert len(rows_g) == 1 and len(rows_g[0]) == 1 and rows_g[0][0].text == "你好朋友"
+
+    # Siloed ChineseDictionary with stacked Pinyin + English interlinear glosses
+    with tempfile.TemporaryDirectory() as td:
+        db_path = os.path.join(td, "dictionary_zh.sqlite")
+        d = ChineseDictionary(db_path=db_path, glossary=g)
+        changed = d.add_from("你好，朋友！说话。")
+        assert "你好" in changed and "朋友" in changed and "说话" in changed
+        rows = d.tokenize_for_transcript("你好，朋友！")
+        zh_toks = [t for t in rows[0] if t.is_russian]
+        assert [t.surface for t in zh_toks] == ["你好", "朋友"]
+        assert zh_toks[0].accented == "nǐ hǎo" and "hello" in zh_toks[0].short_gloss.lower()
+        fam_nh = d.family("你好")
+        assert fam_nh is not None and "nǐ hǎo" in fam_nh.short_gloss and "hello" in fam_nh.short_gloss.lower()
+        assert d.toggle("你好") is True
+        assert d.is_known("你好") is True
+        assert d.is_known("朋友") is False
+        d.close()
+
+    # Chinese SubtitleStream deduplication (no spaces inserted between CJK words)
+    s = SubtitleStream(g, lang="zh")
+    u1 = s.feed("你好朋友", 0.95, 1.0, now=1.0)
+    assert len(u1) == 1 and u1[0].action == "new" and u1[0].text == "你好朋友"
+    u2 = s.feed("你好朋友", 0.95, 1.0, now=1.2)
+    assert not any(u.action in ("new", "replace") for u in u2)
+    print("  [OK] Mandarin Chinese mode (cleaned CC-CEDICT, pinyin glosses, siloed dict & stream)")
+
+
 if __name__ == "__main__":
-    print("Running Russian Subtitles v3 verification suite...")
+    print("Running Subtitle Reader verification suite...")
     test_glossary()
     test_deterministic_rules()
-    test_dedup_and_scroll()
     test_subtitle_stream()
+    test_chinese_mode()
     test_hotspot_and_manual_controls()
     test_change_gate_and_static()
     test_dictionary_and_quarantine()

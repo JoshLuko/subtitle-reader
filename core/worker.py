@@ -18,7 +18,7 @@ from PyQt5.QtCore import QMutex, QMutexLocker, QThread, pyqtSignal
 
 from .capture import Rect, ScreenCapture
 from .dictionary import PersonalDictionary, WordToken
-from .gate import ChangeGate, guard_has_new_text
+from .gate import ChangeGate
 from .ocr import OcrEngine
 from .region import RegionManager
 from .rules import (
@@ -28,12 +28,46 @@ from .rules import (
     known_word_ratio,
     stitch_wrapped_hyphens,
 )
-from .static import OcrBox, StaticFilter
-from .static_mask import StaticPixelSuppressor
+from .static import OcrBox, StaticFilter, SubtitleProfile
 from .stream import SubtitleStream
+from .zh.rules import (
+    clean_zh_line,
+    has_cjk,
+    is_zh_player_ui,
+    known_zh_word_ratio,
+    looks_like_zh_subtitle,
+)
 
 
 log = logging.getLogger("russian_v3")
+diag_log = logging.getLogger("russian_v3.diag")
+if not diag_log.handlers:
+    diag_log.addHandler(logging.NullHandler())
+
+
+_CYR_LOOKALIKE = frozenset("ABCEHKMOPTXacepoxyëёmkbrun")  # m=м k=к b=ь r=г u=и n=п
+
+
+def _cyrillic_lookalike(text: str) -> bool:
+    """True if every letter is a Latin homoglyph of a Cyrillic letter (Hy, Bcë, cmex)."""
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and all(c in _CYR_LOOKALIKE for c in letters)
+
+
+@dataclass(slots=True)
+class DiagEvent:
+    lang: str
+    outcome: str                # "new" | "replace" | "held" | "rejected" | "blank"
+    ocr_ms: float
+    tgt_chars: int
+    lat_chars: int
+    rej_chars: int
+    started_mono: float
+    finished_mono: float
+    mode_h: float | None
+    kept_preview: str
+    rej_details: tuple[str, ...] = ()   # "text (NNpx): reason" per rejected box (tooltip)
+    style_state: str = ""
 
 
 @dataclass
@@ -48,10 +82,6 @@ class TranscriptEvent:
 @dataclass
 class AreaSnapshot:
     active: Rect
-    guard: Rect | None
-    locked: bool
-    manual: bool
-    ignored_screen: list[tuple[int, int, int, int]]
 
 
 class PipelineWorker(QThread):
@@ -59,39 +89,38 @@ class PipelineWorker(QThread):
     dict_changed = pyqtSignal(list)         # lemmas flushed on silence/empty
     area_changed = pyqtSignal(object)       # AreaSnapshot
     status_changed = pyqtSignal(str)
+    diag_ready = pyqtSignal(object)         # DiagEvent
 
     CADENCE_MS = 50                         # 20 Hz cheap poll on mss -> <=25ms avg reveal wait
     WAYLAND_EMPTY_SLEEP_MS = 90             # Calm idle wait when no subtitles are visible
     WAYLAND_HELD_SLEEP_MS = 50              # Responsive wake when a steady subtitle changes
     WAYLAND_ACTIVE_CADENCE_MS = 0           # Zero artificial delay while subtitles are actively streaming
     SLOW_OCR_CONFIRM_MS = 450.0             # Skip marginal confirm re-reads on slow Pi frames
-    CONFIRM_DELAY_S = 0.14                  # Fast cleanup pass for initial messy frames
-    CONFIRM_CONF_THR = 0.88
+    CONFIRM_DELAY_S = 0.18                  # Fast cleanup pass for initial messy frames
+    GROWTH_COALESCE_S = 0.24                # Batch rapid rolling-caption word appends into 1 read
 
     def __init__(
         self,
         region_mgr: RegionManager,
         dictionary: PersonalDictionary,
         engine: OcrEngine | None = None,
+        lang: str = "ru",
         parent=None,
     ):
         super().__init__(parent)
+        self.lang = lang
         self.region_mgr = region_mgr
         self.dictionary = dictionary
-        self.engine = engine or OcrEngine()
+        self.engine = engine or OcrEngine(lang=lang)
         self.capture = ScreenCapture()
-        self.gate = ChangeGate()
-        self.static_filter = StaticFilter()
-        self.pixel_suppressor = StaticPixelSuppressor()
-        self.stream = SubtitleStream(dictionary.glossary)
+        self._build_ocr_state()
 
         self._mutex = QMutex()
         self._running = False
         self._paused = False
         self._pending_confirm_at = 0.0
-        self._prev_guard_mask: np.ndarray | None = None
-        self._pixel_rect: Rect | None = None
         self._last_area_sig: tuple | None = None
+        self._last_read_end_mono: float | None = None
         self._dict_q: queue.Queue[str | None] = queue.Queue()
         self._dict_thread: threading.Thread | None = None
 
@@ -142,21 +171,41 @@ class PipelineWorker(QThread):
     def stop(self) -> None:
         self._running = False
 
+    def _build_ocr_state(self) -> None:
+        """Fresh OCR pipeline state, exactly as at program start."""
+        self.gate = ChangeGate()
+        real_sub_fn = (
+            (lambda t, g=self.dictionary.glossary: looks_like_zh_subtitle(t, g))
+            if self.lang == "zh"
+            else None
+        )
+        self.static_filter = StaticFilter(is_real_subtitle=real_sub_fn)
+        self.profile = SubtitleProfile(is_real_subtitle=real_sub_fn)
+        self.stream = SubtitleStream(self.dictionary.glossary, lang=self.lang)
+
+    def soft_reset(self) -> None:
+        """Return the OCR pipeline to its just-launched state (models stay loaded)."""
+        with QMutexLocker(self._mutex):
+            self._build_ocr_state()
+            self.engine.reset_cache()
+
     def clear_stream(self) -> None:
         with QMutexLocker(self._mutex):
             self.stream.reset()
             self.gate.reset()
             self.engine.reset_cache()
+            self.static_filter.reset()
+            self.profile.reset()
 
     def set_manual_rect(self, rect: Rect) -> Rect:
         with QMutexLocker(self._mutex):
+            prev = self.region_mgr.current_rect
             r = self.region_mgr.set_manual(rect)
             self.gate.reset()
             self.engine.reset_cache()
             self.capture.cancel_prefetch()
-            self.pixel_suppressor.reset()
-            self._pixel_rect = None
-            self._prev_guard_mask = None
+            if (r.w, r.h) != (prev.w, prev.h):
+                self.profile.reset()
             return r
 
     def nudge_rect(self, dx: int, dy: int) -> Rect:
@@ -165,28 +214,17 @@ class PipelineWorker(QThread):
             self.gate.reset()
             self.engine.reset_cache()
             self.capture.cancel_prefetch()
-            self.pixel_suppressor.reset()
-            self._pixel_rect = None
-            self._prev_guard_mask = None
-            return r
-
-    def set_auto_mode(self) -> Rect:
-        with QMutexLocker(self._mutex):
-            r = self.region_mgr.set_auto()
-            self.gate.reset()
-            self.engine.reset_cache()
-            self.capture.cancel_prefetch()
-            self.static_filter.reset()
-            self.pixel_suppressor.reset()
-            self._pixel_rect = None
-            self._prev_guard_mask = None
             return r
 
     # -- main loop -----------------------------------------------------------
     def run(self) -> None:
         self._running = True
         self._start_dict_writer()
-        self.status_changed.emit("Loading PP-OCRv5 eslav & Russian glossary…")
+        self.status_changed.emit(
+            "Loading PP-OCRv5 Chinese & CC-CEDICT…"
+            if self.lang == "zh"
+            else "Loading PP-OCRv5 eslav & Russian glossary…"
+        )
         try:
             self.dictionary.glossary.ensure()
             self.engine.load()
@@ -196,8 +234,9 @@ class PipelineWorker(QThread):
             self._stop_dict_writer()
             return
 
-        self.status_changed.emit(f"Ready ({self.engine.backend_name}) · Auto hotspot")
-        log.info("Worker started (%s)", self.engine.backend_name)
+        r0 = self.region_mgr.current_rect
+        self.status_changed.emit(f"Ready ({self.engine.backend_name}) · {r0.w}×{r0.h}")
+        log.info("Worker started (%s, lang=%s)", self.engine.backend_name, self.lang)
 
         while self._running:
             t0 = time.perf_counter()
@@ -236,136 +275,186 @@ class PipelineWorker(QThread):
     def _step(self) -> str:
         now = time.monotonic()
         with QMutexLocker(self._mutex):
-            plan = self.region_mgr.plan(now)
+            crop_rect = self.region_mgr.current_rect
 
-        raw_env = self.capture.grab(plan.envelope)
-
-        # Slice active hot zone from the grabbed envelope (zero extra grab!)
-        ax = plan.active.x - plan.envelope.x
-        ay = plan.active.y - plan.envelope.y
-        active_raw = raw_env[ay : ay + plan.active.h, ax : ax + plan.active.w]
-
-        if self._pixel_rect != plan.active:
-            self.pixel_suppressor.reset()
-            self._pixel_rect = plan.active
-
-        verdict = self.gate.evaluate(active_raw, now)
-
-        # Check upper guard strip for sudden 3-line YouTube bursts
-        guard_triggered = False
-        if plan.upper_guard is not None:
-            gx = plan.upper_guard.x - plan.envelope.x
-            gy = plan.upper_guard.y - plan.envelope.y
-            guard_raw = raw_env[
-                gy : gy + plan.upper_guard.h, gx : gx + plan.upper_guard.w
-            ]
-            guard_triggered, self._prev_guard_mask = guard_has_new_text(
-                guard_raw, self._prev_guard_mask
-            )
+        crop_raw = self.capture.grab(crop_rect)
+        verdict = self.gate.evaluate(crop_raw, now)
 
         # Check if a fade-in confirm retry is due
         confirm_due = bool(self._pending_confirm_at and now >= self._pending_confirm_at)
-        if not verdict.should_ocr and not guard_triggered and not confirm_due:
+        if not verdict.should_ocr and not confirm_due:
             if verdict.reason == "empty":
                 self._flush_empty(now)
-            self._publish_area(plan, self.pixel_suppressor.locked_rects_screen(plan.active.x, plan.active.y))
+            self._publish_area(crop_rect)
             return verdict.reason
+
+        # Batch rapid word-by-word rolling growth (~240ms floor) while firing at 0ms on fresh lines!
+        if (
+            not confirm_due
+            and verdict.reason == "grew"
+            and self._last_read_end_mono is not None
+            and (now - self._last_read_end_mono) < self.GROWTH_COALESCE_S
+        ):
+            self._publish_area(crop_rect)
+            return "held"
 
         if confirm_due:
             self._pending_confirm_at = 0.0
 
-        # Choose crop: expand upward immediately if upper guard fired
-        crop_rect = plan.active
-        crop_raw = active_raw
-        if guard_triggered and plan.upper_guard is not None:
-            crop_rect = plan.envelope
-            crop_raw = raw_env
-
+        started_mono = time.monotonic()
         t_ocr = time.perf_counter()
-        raw_bgr = self.capture.to_bgr(crop_raw)
-        # Selectively dissolve exposed pixels inside confirmed static-logo patches only
-        bgr = (
-            self.pixel_suppressor.clean_for_ocr(raw_bgr, now)
-            if crop_rect == plan.active
-            else raw_bgr
-        )
-        # Overlap next Wayland grim capture with MNN inference so the next cycle has ~0ms grab wait!
-        if self.capture.is_wayland and plan.locked:
-            self.capture.prefetch(plan.envelope)
+        bgr = self.capture.to_bgr(crop_raw)
+        frame_hw = (bgr.shape[0], bgr.shape[1])
         boxes = self.engine.read(bgr)
-
-        # If a detected box crowds top or side edges of hot zone, widen once this cycle
-        raw_rects = [(b.x0, b.y0, b.x1, b.y1) for b in boxes]
-        with QMutexLocker(self._mutex):
-            need_up = (not guard_triggered) and self.region_mgr.crowds_top(raw_rects)
-            need_wide = self.region_mgr.crowds_sides(raw_rects, crop_rect.w)
-            if need_up:
-                crop_rect = self.region_mgr.expanded_up(crop_rect)
-            if need_wide:
-                crop_rect = self.region_mgr.expanded_wide(crop_rect)
-
-        if need_up or need_wide:
-            self.capture.cancel_prefetch()
-            bgr = self.capture.to_bgr(self.capture.grab(crop_rect))
-            boxes = self.engine.read(bgr)
-
         ocr_ms = (time.perf_counter() - t_ocr) * 1000.0
+        for b in boxes:
+            b.reject_reason = ""
 
-        # Filter static watermarks & logos in screen coordinates
-        kept, box_ignored = self.static_filter.filter(boxes, crop_rect.x, crop_rect.y, now)
-        # Hand newly confirmed static text boxes to the surgical pixel suppressor so DBNet
-        # won't merge them with adjacent subtitles on future frames
-        if box_ignored and crop_rect == plan.active:
-            local_locks = [
-                (sx - plan.active.x, sy - plan.active.y, sx - plan.active.x + sw, sy - plan.active.y + sh)
-                for sx, sy, sw, sh in box_ignored
-            ]
-            self.pixel_suppressor.register_boxes(raw_bgr, local_locks, now)
-        pixel_ignored = self.pixel_suppressor.locked_rects_screen(plan.active.x, plan.active.y)
-        ignored_screen = list(dict.fromkeys(list(box_ignored) + pixel_ignored))
-
-        # Filter outlier glyph heights once subtitle line height is learned
-        with QMutexLocker(self._mutex):
-            kept = [b for b in kept if self.region_mgr.height_ok(b.height)]
+        # 1. Text-identity static watermark filter (never blinds screen coordinates/pixels)
+        kept = self.static_filter.filter(boxes, crop_rect.x, crop_rect.y, now)
+        # 2. Caption-style gate (stroke + text colour) & glyph-baseline tilt (drops graphics, rotated text)
+        kept = self.profile.filter(kept)
 
         # Group into top-to-bottom, left-to-right subtitle rows
-        rows, cyr_rects = self._group_rows(kept)
-
-        with QMutexLocker(self._mutex):
-            if cyr_rects:
-                self.region_mgr.observe(crop_rect, cyr_rects, now)
-            plan_after = self.region_mgr.plan(now)
-
-        self._publish_area(plan_after, ignored_screen)
+        rows, _ = self._group_rows(kept, target_fn=has_cjk if self.lang == "zh" else has_cyrillic)
+        if self.lang == "zh":
+            rows = [r for r in (self._drop_stray_singles(r) for r in rows) if r]
+        script = "Chinese" if self.lang == "zh" else "Cyrillic"
+        in_rows = {id(b) for r in rows for b in r}
+        for b in kept:
+            if id(b) not in in_rows and not b.reject_reason:
+                b.reject_reason = (
+                    f"not {script}, outside the subtitle row"
+                    if rows
+                    else f"no {script} line on screen to anchor to"
+                )
+        self._publish_area(crop_rect)
 
         if not rows:
-            self.gate.accept(verdict.edges, had_text=False, now=now)
+            self._emit_diag(
+                outcome="rejected" if boxes else "blank",
+                ocr_ms=ocr_ms,
+                started_mono=started_mono,
+                cleaned_rows=(),
+                surviving_ids=set(),
+                all_boxes=boxes,
+                min_conf=0.0,
+                ratio=0.0,
+            )
+            self.gate.accept(
+                verdict.edges,
+                had_text=False,
+                now=now,
+                strokes=verdict.strokes,
+                frame_shape=frame_hw,
+            )
             self._flush_empty(now)
             return "empty"
 
         cleaned_rows: list[str] = []
         used_scores: list[float] = []
+        surviving_ids: set[int] = set()
+        surviving_rects: list[tuple[float, float, float, float]] = []
         for row in rows:
-            joined = " ".join(b.text for b in row)
-            cl = clean_line(joined, self.dictionary.glossary, cyr_hint=True)
-            if cl and not is_player_ui(cl):
-                cleaned_rows.append(cl)
-                used_scores.extend(b.score for b in row)
+            if self.lang == "zh":
+                parts: list[str] = []
+                for b in row:
+                    t = b.text.strip()
+                    if not t:
+                        continue
+                    if parts and not (
+                        ("\u4e00" <= parts[-1][-1] <= "\u9fff")
+                        or ("\u4e00" <= t[0] <= "\u9fff")
+                    ):
+                        parts.append(" " + t)
+                    else:
+                        parts.append(t)
+                cl = clean_zh_line("".join(parts))
+                if cl and not is_player_ui(cl) and not is_zh_player_ui(cl):
+                    cleaned_rows.append(cl)
+                    used_scores.extend(b.score for b in row)
+                    surviving_ids.update(id(b) for b in row)
+                    surviving_rects.extend((b.x0, b.y0, b.x1, b.y1) for b in row)
+                else:
+                    why = "player UI text" if cl else "nothing left after cleanup"
+                    for b in row:
+                        b.reject_reason = why
+            else:
+                joined = " ".join(b.text for b in row)
+                cl = clean_line(joined, self.dictionary.glossary, cyr_hint=True)
+                if cl and not is_player_ui(cl):
+                    cleaned_rows.append(cl)
+                    used_scores.extend(b.score for b in row)
+                    surviving_ids.update(id(b) for b in row)
+                    surviving_rects.extend((b.x0, b.y0, b.x1, b.y1) for b in row)
+                else:
+                    why = "player UI text" if cl else "nothing left after cleanup"
+                    for b in row:
+                        b.reject_reason = why
 
         if not cleaned_rows:
-            self.gate.accept(verdict.edges, had_text=False, now=now)
+            self._emit_diag(
+                outcome="rejected" if boxes else "blank",
+                ocr_ms=ocr_ms,
+                started_mono=started_mono,
+                cleaned_rows=(),
+                surviving_ids=set(),
+                all_boxes=boxes,
+                min_conf=0.0,
+                ratio=0.0,
+            )
+            self.gate.accept(
+                verdict.edges,
+                had_text=False,
+                now=now,
+                strokes=verdict.strokes,
+                frame_shape=frame_hw,
+            )
             self._flush_empty(now)
             return "empty"
 
-        text = stitch_wrapped_hyphens("\n".join(cleaned_rows))
+        text = "\n".join(cleaned_rows) if self.lang == "zh" else stitch_wrapped_hyphens("\n".join(cleaned_rows))
         min_conf = min(used_scores) if used_scores else 1.0
-        ratio = known_word_ratio(text, self.dictionary.glossary)
+        ratio = (
+            known_zh_word_ratio(text, self.dictionary.glossary)
+            if self.lang == "zh"
+            else known_word_ratio(text, self.dictionary.glossary)
+        )
 
-        self.gate.accept(verdict.edges, had_text=True, now=now)
+        self.gate.accept(
+            verdict.edges,
+            had_text=True,
+            now=now,
+            strokes=verdict.strokes,
+            text_rects=surviving_rects,
+            frame_shape=frame_hw,
+        )
 
         updates = self.stream.feed(text, min_conf, ratio, now)
+        ui_actions = [u.action for u in updates if u.action != "dict_only"]
         if not updates:
+            self._emit_diag(
+                outcome="held",
+                ocr_ms=ocr_ms,
+                started_mono=started_mono,
+                cleaned_rows=cleaned_rows,
+                surviving_ids=surviving_ids,
+                all_boxes=boxes,
+                min_conf=min_conf,
+                ratio=ratio,
+            )
             return "held"
+
+        self._emit_diag(
+            outcome=ui_actions[-1] if ui_actions else "held",
+            ocr_ms=ocr_ms,
+            started_mono=started_mono,
+            cleaned_rows=cleaned_rows,
+            surviving_ids=surviving_ids,
+            all_boxes=boxes,
+            min_conf=min_conf,
+            ratio=ratio,
+        )
 
         # Only schedule a follow-up confirm pass when OCR is actually uncertain
         # (never waste a 2nd OCR pass on 95%+ confident reads containing proper nouns).
@@ -376,14 +465,10 @@ class PipelineWorker(QThread):
         if need_confirm:
             self._pending_confirm_at = now + self.CONFIRM_DELAY_S
 
-        mode_str = (
-            "Manual"
-            if plan_after.manual
-            else ("Hotspot locked" if plan_after.locked else "Discovering zone…")
-        )
-        self.status_changed.emit(
-            f"{mode_str} · {ocr_ms:.0f} ms · {plan_after.active.w}×{plan_after.active.h}"
-        )
+        lang_badge = "ZH" if self.lang == "zh" else "RU"
+        mh = self.profile.mode_height
+        h_str = f" · h≈{mh:.0f}px" if mh is not None else ""
+        self.status_changed.emit(f"{lang_badge} · {ocr_ms:.0f} ms · {crop_rect.w}×{crop_rect.h}{h_str}")
         for u in updates:
             # SQLite writes + pymorphy3 lexeme expansion run asynchronously so UI stays instant
             if u.new_dict_words:
@@ -404,6 +489,79 @@ class PipelineWorker(QThread):
             )
         return "ocr"
 
+    def _emit_diag(
+        self,
+        outcome: str,
+        ocr_ms: float,
+        started_mono: float,
+        cleaned_rows,
+        surviving_ids: set[int],
+        all_boxes: list[OcrBox],
+        min_conf: float,
+        ratio: float,
+    ) -> None:
+        finished_mono = time.monotonic()
+        wait_s = (
+            max(0.0, started_mono - self._last_read_end_mono)
+            if self._last_read_end_mono is not None
+            else 0.0
+        )
+        self._last_read_end_mono = finished_mono
+
+        joined_kept = " / ".join(cleaned_rows) if cleaned_rows else ""
+        if self.lang == "zh":
+            tgt_chars = sum(1 for c in joined_kept if "\u4e00" <= c <= "\u9fff")
+        else:
+            tgt_chars = sum(1 for c in joined_kept if "\u0400" <= c <= "\u04ff")
+        lat_chars = sum(1 for c in joined_kept if ("A" <= c <= "Z") or ("a" <= c <= "z"))
+
+        rej_boxes = [b for b in all_boxes if id(b) not in surviving_ids]
+        rej_chars = sum(sum(1 for c in b.text if not c.isspace()) for b in rej_boxes)
+        rej_preview = " | ".join(
+            f"{b.text}({b.effective_h:.0f}px)" for b in rej_boxes[:6]
+        )
+        rej_details = tuple(
+            f"{b.text} ({b.effective_h:.0f}px): {b.reject_reason or 'unclassified'}"
+            for b in rej_boxes[:8]
+        )
+        mh = self.profile.mode_height
+
+        diag_log.info(
+            "READ lang=%s out=%s ms=%.0f wait_s=%.2f tgt=%d lat=%d rej=%d mode_h=%s conf=%.2f ratio=%.2f kept=%r rej_boxes=%r reasons=%r",
+            self.lang,
+            outcome,
+            ocr_ms,
+            wait_s,
+            tgt_chars,
+            lat_chars,
+            rej_chars,
+            f"{mh:.1f}" if mh is not None else "none",
+            min_conf,
+            ratio,
+            joined_kept[:120],
+            rej_preview[:120],
+            " | ".join(rej_details),
+        )
+        for line in self.profile.last_style_report:
+            diag_log.info("%s", line)
+        self.profile.last_style_report = []
+        self.diag_ready.emit(
+            DiagEvent(
+                lang=self.lang,
+                outcome=outcome,
+                ocr_ms=ocr_ms,
+                tgt_chars=tgt_chars,
+                lat_chars=lat_chars,
+                rej_chars=rej_chars,
+                started_mono=started_mono,
+                finished_mono=finished_mono,
+                mode_h=mh,
+                kept_preview=joined_kept[:160],
+                rej_details=rej_details,
+                style_state=self.profile.state_text() if rej_boxes else "",
+            )
+        )
+
     def _flush_empty(self, now: float) -> None:
         flushed = self.stream.on_empty(now)
         if flushed:
@@ -412,9 +570,17 @@ class PipelineWorker(QThread):
     @staticmethod
     def _group_rows(
         boxes: list[OcrBox],
+        target_fn=has_cyrillic,
     ) -> tuple[list[list[OcrBox]], list[tuple[float, float, float, float]]]:
-        """Group detected boxes into reading-order rows anchored on Cyrillic content."""
-        cyr = [b for b in boxes if has_cyrillic(b.text)]
+        """Group detected boxes into reading-order rows anchored on target-script content."""
+        # Anchor on target-script boxes; in Russian mode also on boxes made only of
+        # Latin look-alikes of Cyrillic letters (OCR reading Ну as Hy, Всё as Bcë).
+        cyr = [
+            b
+            for b in boxes
+            if target_fn(b.text)
+            or (target_fn is has_cyrillic and _cyrillic_lookalike(b.text))
+        ]
         if not cyr:
             return [], []
 
@@ -422,12 +588,23 @@ class PipelineWorker(QThread):
         bot = max(b.y1 for b in cyr)
         med_h = float(np.median([b.height for b in cyr]))
 
-        # Keep non-Cyrillic boxes (English names, numbers, >>) sitting within the subtitle block
+        # Keep non-target boxes (inline English names, numbers, >>, whole Latin caption
+        # lines) that already passed the caption-style gate, when they sit inside the
+        # subtitle band (within one line above/below) and horizontally within reach of
+        # the target-script text — never distant browser sidebars!
+        max_h_gap = max(36.0, med_h * 3.0)
+        span_x0 = min(c.x0 for c in cyr) - max_h_gap
+        span_x1 = max(c.x1 for c in cyr) + max_h_gap
         keep = [
             b
             for b in boxes
-            if has_cyrillic(b.text)
-            or (b.y1 >= top - med_h * 0.55 and b.y0 <= bot + med_h * 0.55)
+            if target_fn(b.text)
+            or (
+                b.y1 >= top - med_h
+                and b.y0 <= bot + med_h
+                and b.x1 >= span_x0
+                and b.x0 <= span_x1
+            )
         ]
         keep.sort(key=lambda b: b.cy)
 
@@ -447,18 +624,25 @@ class PipelineWorker(QThread):
         cyr_rects = [(b.x0, b.y0, b.x1, b.y1) for b in cyr]
         return rows, cyr_rects
 
-    def _publish_area(self, plan, ignored_screen: list[tuple[int, int, int, int]]) -> None:
-        sig = (
-            plan.active.as_tuple(),
-            plan.upper_guard.as_tuple() if plan.upper_guard else None,
-            plan.locked,
-            plan.manual,
-            tuple(ignored_screen),
-        )
+    @staticmethod
+    def _drop_stray_singles(row: list[OcrBox]) -> list[OcrBox]:
+        """Drop 1-character boxes standing apart from the rest of a row (stripes or
+        edges read as 一/二/小, a lone digit) so they aren't glued onto the line."""
+        if len(row) < 2:
+            return row
+        h = float(np.median([b.height for b in row]))
+        keep: list[OcrBox] = []
+        for b in row:
+            if sum(1 for c in b.text if c.isalnum()) == 1:
+                gap = min(max(o.x0 - b.x1, b.x0 - o.x1) for o in row if o is not b)
+                if gap > h:
+                    b.reject_reason = "stray single character apart from the line"
+                    continue
+            keep.append(b)
+        return keep or row
+
+    def _publish_area(self, active: Rect) -> None:
+        sig = active.as_tuple()
         if sig != self._last_area_sig:
             self._last_area_sig = sig
-            self.area_changed.emit(
-                AreaSnapshot(
-                    plan.active, plan.upper_guard, plan.locked, plan.manual, ignored_screen
-                )
-            )
+            self.area_changed.emit(AreaSnapshot(active))
