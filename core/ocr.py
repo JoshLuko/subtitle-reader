@@ -121,8 +121,11 @@ class OcrEngine:
         self._ocr = None
         self._map_boxes = None
         self.backend_name = "unloaded"
-        # Cached line crops from previous frame: (ix0, iy0, ix1, iy1, gray_patch, txt, score)
-        self._prev_lines: list[tuple[int, int, int, int, np.ndarray, str, float]] = []
+        # Cached line crops from previous frame:
+        # (ix0, iy0, ix1, iy1, gray_patch, txt, score, char_confs)
+        self._prev_lines: list[
+            tuple[int, int, int, int, np.ndarray, str, float, tuple[float, ...]]
+        ] = []
         self._prev_shape: tuple[int, int] | None = None
 
     def reset_cache(self) -> None:
@@ -145,6 +148,7 @@ class OcrEngine:
             "Global.use_cls": False,
             "Global.log_level": "error",
             "Global.text_score": self.min_score,
+            "Global.return_word_box": True,
             "Det.engine_type": engine_type,
             "Det.ocr_version": OCRVersion.PPOCRV5,
             "Det.model_type": ModelType.MOBILE,
@@ -157,6 +161,7 @@ class OcrEngine:
             "Rec.lang_type": LangRec.CH if self.lang == "zh" else LangRec.ESLAV,
             "Rec.ocr_version": OCRVersion.PPOCRV5,
             "Rec.model_type": ModelType.MOBILE,
+            "Rec.rec_batch_num": 1,
         }
         if not use_mnn:
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = max(
@@ -198,6 +203,16 @@ class OcrEngine:
         self._ocr = ocr
         self.backend_name = "MNN-FP16" if use_mnn else "ONNX-CPU"
 
+    @staticmethod
+    def _strip_with_confs(
+        raw_txt: str, raw_confs: list[float] | tuple[float, ...] | None
+    ) -> tuple[str, tuple[float, ...]]:
+        text = raw_txt.strip()
+        if not text or not raw_confs or len(raw_confs) != len(raw_txt):
+            return text, ()
+        l_trim = len(raw_txt) - len(raw_txt.lstrip())
+        return text, tuple(float(c) for c in raw_confs[l_trim : l_trim + len(text)])
+
     def _match_cached_line(
         self,
         gray_full: np.ndarray,
@@ -205,13 +220,13 @@ class OcrEngine:
         iy0: int,
         ix1: int,
         iy1: int,
-    ) -> tuple[int, int, int, int, np.ndarray, str, float] | None:
+    ) -> tuple[int, int, int, int, np.ndarray, str, float, tuple[float, ...]] | None:
         """Check if a detected line box is pixel-identical (in place or scrolled vertically)."""
         if not self._prev_lines:
             return None
         h = gray_full.shape[0]
         bw, bh = ix1 - ix0, iy1 - iy0
-        for px0, py0, px1, py1, pgray, ptxt, psc in self._prev_lines:
+        for px0, py0, px1, py1, pgray, ptxt, psc, pconfs in self._prev_lines:
             pw, ph = px1 - px0, py1 - py0
             if abs(ix0 - px0) > 6 or abs(bw - pw) > 6 or abs(bh - ph) > 5:
                 continue
@@ -231,7 +246,7 @@ class OcrEngine:
                 # Strict pixel gate: even a single added period/comma (>4 changed pixels)
                 # forces a fresh Rec pass so punctuation/typos are never frozen.
                 if float(diff.mean()) < 2.0 and int(np.count_nonzero(diff > 32)) <= 4:
-                    return (px0, cy0, px1, cy1, cur_slice.copy(), ptxt, psc)
+                    return (px0, cy0, px1, cy1, cur_slice.copy(), ptxt, psc, pconfs)
         return None
 
     def read(self, bgr: np.ndarray) -> list[OcrBox]:
@@ -273,11 +288,14 @@ class OcrEngine:
             n = len(cropped_list)
             txts: list[str] = [""] * n
             scores: list[float] = [0.0] * n
+            confs_per_box: list[tuple[float, ...]] = [()] * n
             raw_coords: list[tuple[float, float, float, float, float, float]] = []
             miss_idx: list[int] = []
             miss_meta: list[tuple[int, int, int, int]] = []
             miss_crops: list[np.ndarray] = []
-            next_cache: list[tuple[int, int, int, int, np.ndarray, str, float] | None] = [None] * n
+            next_cache: list[
+                tuple[int, int, int, int, np.ndarray, str, float, tuple[float, ...]] | None
+            ] = [None] * n
 
             for idx, poly in enumerate(boxes):
                 px0, py0, px1, py1, font_h, tilt_deg = _poly_geometry(poly)
@@ -297,6 +315,7 @@ class OcrEngine:
                 if hit is not None:
                     txts[idx] = hit[5]
                     scores[idx] = hit[6]
+                    confs_per_box[idx] = hit[7]
                     next_cache[idx] = hit
                 else:
                     miss_idx.append(idx)
@@ -306,13 +325,21 @@ class OcrEngine:
             if miss_crops:
                 try:
                     rec_res = ocr.recognize_txt(miss_crops)
-                    for idx, (ix0, iy0, ix1, iy1), r_tx, r_sc in zip(
-                        miss_idx, miss_meta, rec_res.txts, rec_res.scores
+                    w_infos = getattr(rec_res, "word_results", None) or [None] * len(miss_idx)
+                    for idx, (ix0, iy0, ix1, iy1), r_tx, r_sc, w_info in zip(
+                        miss_idx, miss_meta, rec_res.txts, rec_res.scores, w_infos
                     ):
                         t_str = str(r_tx)
                         s_val = float(r_sc)
+                        raw_c = getattr(w_info, "confs", None) if w_info is not None else None
+                        c_tup = (
+                            tuple(float(c) for c in raw_c)
+                            if raw_c is not None and len(raw_c) == len(t_str)
+                            else ()
+                        )
                         txts[idx] = t_str
                         scores[idx] = s_val
+                        confs_per_box[idx] = c_tup
                         next_cache[idx] = (
                             ix0,
                             iy0,
@@ -321,6 +348,7 @@ class OcrEngine:
                             gray_full[iy0:iy1, ix0:ix1].copy(),
                             t_str,
                             s_val,
+                            c_tup,
                         )
                 except Exception:  # noqa: BLE001
                     self._prev_lines.clear()
@@ -329,9 +357,11 @@ class OcrEngine:
             self._prev_lines = [entry for entry in next_cache if entry is not None][-8:]
 
             out: list[OcrBox] = []
-            for (x0, y0, x1, y1, font_h, tilt_deg), tx, sc in zip(raw_coords, txts, scores):
+            for (x0, y0, x1, y1, font_h, tilt_deg), tx, sc, raw_c in zip(
+                raw_coords, txts, scores, confs_per_box
+            ):
                 score = float(sc)
-                text = tx.strip()
+                text, char_confs = self._strip_with_confs(tx, raw_c)
                 if not text or score < self.min_score or x1 <= x0 or y1 <= y0:
                     continue
                 if (
@@ -360,6 +390,7 @@ class OcrEngine:
                         font_h=font_h,
                         tilt_deg=tilt_deg,
                         style=st,
+                        char_confs=char_confs,
                     )
                 )
             return out
@@ -370,12 +401,14 @@ class OcrEngine:
         scores = getattr(res, "scores", None)
         if boxes is None or txts is None or scores is None:
             return []
+        w_infos = getattr(res, "word_results", None) or [None] * len(txts)
 
         gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         out = []
-        for poly, tx, sc in zip(boxes, txts, scores):
+        for poly, tx, sc, w_info in zip(boxes, txts, scores, w_infos):
             score = float(sc)
-            text = str(tx).strip()
+            raw_c = getattr(w_info, "confs", None) if w_info is not None else None
+            text, char_confs = self._strip_with_confs(str(tx), raw_c)
             if not text or score < self.min_score:
                 continue
             if (
@@ -409,6 +442,7 @@ class OcrEngine:
                     font_h=ink_h,
                     tilt_deg=tilt_deg,
                     style=st,
+                    char_confs=char_confs,
                 )
             )
         return out

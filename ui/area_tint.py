@@ -89,8 +89,11 @@ class AreaTintOverlay(QWidget):
         ar = QRect(self._active.x - ox, self._active.y - oy, self._active.w, self._active.h)
         fill = QColor(140, 245, 175, 22)
         border = QColor(90, 225, 145, 185)
-        p.fillRect(ar, fill)
         if is_win:
+            # Windows excludes this window from capture; elsewhere (grim) the overlay is
+            # in every screenshot, so the capture area stays unpainted (border only,
+            # drawn outside it) to keep OCR pixels and learned text colour untinted.
+            p.fillRect(ar, fill)
             p.setPen(QPen(border, 1.5))
             p.drawRect(ar.adjusted(0, 0, -1, -1))
         else:

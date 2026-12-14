@@ -13,6 +13,7 @@ import os
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
+    QButtonGroup,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -24,6 +25,7 @@ from PyQt5.QtWidgets import (
 
 from core.capture import Rect
 from core.dictionary import PersonalDictionary
+from core.region import write_settings
 from core.worker import AreaSnapshot, DiagEvent, PipelineWorker, TranscriptEvent
 from core.zh.dictionary import ChineseDictionary
 from .area_tint import AreaTintOverlay
@@ -128,6 +130,19 @@ class MainWindow(QWidget):
             b.setChecked(True)
             b.toggled.connect(self._on_filter)
             bar.addWidget(b)
+
+        self.btn_sort_alpha = QPushButton("Alphabetical")
+        self.btn_sort_freq = QPushButton("Frequency")
+        self.btn_sort_alpha.setToolTip("Sort the dictionary A–Я")
+        self.btn_sort_freq.setToolTip("Sort the dictionary by times seen, most first")
+        self._sort_group = QButtonGroup(self)
+        self._sort_group.setExclusive(True)
+        for b in (self.btn_sort_alpha, self.btn_sort_freq):
+            b.setCheckable(True)
+            self._sort_group.addButton(b)
+            bar.addWidget(b)
+        self.btn_sort_alpha.setChecked(True)
+        self.btn_sort_alpha.toggled.connect(self._on_sort)
 
         self.btn_dict = QPushButton("Personal Dictionary")
         self.btn_dict.setCheckable(True)
@@ -329,7 +344,14 @@ class MainWindow(QWidget):
         self.btn_known.setVisible(on)
         self.btn_unknown.setVisible(on)
         self.btn_defined.setVisible(on)
+        self.btn_sort_alpha.setVisible(on)
+        self.btn_sort_freq.setVisible(on)
         self._save_ui_pref("show_dict", on)
+
+    def _on_sort(self, _on: bool = False) -> None:
+        mode = "freq" if self.btn_sort_freq.isChecked() else "alpha"
+        self.dict_panel.set_sort(mode)
+        self._save_ui_pref("dict_sort", mode)
 
     def _on_filter(self, _on: bool = False) -> None:
         show_k = self.btn_known.isChecked()
@@ -401,6 +423,7 @@ class MainWindow(QWidget):
         show_area = False
         show_diag = False
         interlinear = False
+        dict_sort = "alpha"
         if self._settings_path and os.path.isfile(self._settings_path):
             try:
                 with open(self._settings_path, encoding="utf-8") as f:
@@ -419,6 +442,8 @@ class MainWindow(QWidget):
                     show_area = data["show_area"]
                 if isinstance(data.get("show_diag"), bool):
                     show_diag = data["show_diag"]
+                if data.get("dict_sort") in ("alpha", "freq"):
+                    dict_sort = data["dict_sort"]
             except Exception:  # noqa: BLE001
                 pass
 
@@ -430,6 +455,8 @@ class MainWindow(QWidget):
             (self.btn_area, show_area),
             (self.btn_interlinear, interlinear),
             (self.btn_diag, show_diag),
+            (self.btn_sort_alpha, dict_sort == "alpha"),
+            (self.btn_sort_freq, dict_sort == "freq"),
         ):
             btn.blockSignals(True)
             btn.setChecked(val)
@@ -445,6 +472,9 @@ class MainWindow(QWidget):
         self.btn_known.setVisible(show_dict)
         self.btn_unknown.setVisible(show_dict)
         self.btn_defined.setVisible(show_dict)
+        self.btn_sort_alpha.setVisible(show_dict)
+        self.btn_sort_freq.setVisible(show_dict)
+        self.dict_panel.set_sort(dict_sort)
         self.dict_panel.set_filter(show_k, show_u, defined_only)
 
     def _save_ui_pref(self, key: str, value) -> None:
@@ -457,8 +487,7 @@ class MainWindow(QWidget):
                 with open(self._settings_path, encoding="utf-8") as f:
                     data = json.load(f)
             data[key] = value
-            with open(self._settings_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            write_settings(self._settings_path, data)
         except Exception:  # noqa: BLE001
             pass
 

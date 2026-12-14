@@ -33,10 +33,15 @@ _JUNK_SENSE_RE = re.compile(
     r"also (?:written|pr\.?|pronounced)\b|"
     r"same as\b|"
     r"classifier\b|"
-    r"(?:pr\.|pronounced)\b"
+    r"(?:pr\.|pronounced)\b|"
+    r".*\bpr\.(?=\s|$)"            # "Taiwan pr. [ze2]" (bracket already stripped)
     r")",
     re.IGNORECASE,
 )
+_RESTATED_RE = re.compile(r"\((?:idiom|coll\.|lit\.|literary|fig\.)\)|^\s*lit\. ", re.IGNORECASE)
+_KIN_RE = re.compile(r"\b(?:father|mother|husband|wife|brother|sister|son|daughter)'s\b", re.IGNORECASE)
+_SURNAME_RE = re.compile(r"^\s*surname ([A-Z][a-z\u00fc]+)\s*$")
+_CLASSIFIER_RE = re.compile(r"^\s*classifier for ([^;,(]+)", re.IGNORECASE)
 
 # Hand-tuned spoken-Mandarin core: (pinyin_override or "", short_gloss)
 CORE_OVERRIDES: dict[str, tuple[str, str]] = {
@@ -325,6 +330,87 @@ CORE_OVERRIDES: dict[str, tuple[str, str]] = {
     "苏": ("sū", "(name)"),
     "奥": ("ào", "(name)"),
     "鲁": ("lǔ", "(name)"),
+    # -- Polyphonic compounds: CC-CEDICT lists the literary/legal reading first and
+    #    the data build kept its pinyin; spoken subtitles use the neutral-tone word.
+    "告诉": ("gào su", "tell"),
+    "地方": ("dì fang", "place"),
+    "故事": ("gù shi", "story"),
+    "人家": ("rén jia", "others / someone"),
+    "媳妇": ("xí fu", "wife"),
+    "妻子": ("qī zi", "wife"),
+    "大夫": ("dài fu", "doctor"),
+    "本事": ("běn shi", "ability"),
+    "生意": ("shēng yi", "business"),
+    "花儿": ("huār", "flower"),
+    "猴儿": ("hóur", "monkey"),
+    "卵子": ("luǎn zǐ", "ovum"),
+    "幺": ("yāo", "youngest / one"),
+    # -- Surnames whose first-listed sense is archaic ("a type of battle-ax"); in
+    #    dialogue these characters are names almost every time
+    "刘": ("liú", "(surname) Liu"),
+    "陈": ("chén", "(surname) Chen"),
+    "赵": ("zhào", "(surname) Zhao"),
+    "吴": ("wú", "(surname) Wu"),
+    "冯": ("féng", "(surname) Feng"),
+    "郭": ("guō", "(surname) Guo"),
+    "曹": ("cáo", "(surname) Cao"),
+    "萧": ("xiāo", "(surname) Xiao"),
+    "袁": ("yuán", "(surname) Yuan"),
+    "魏": ("wèi", "(surname) Wei"),
+    "吕": ("lǚ", "(surname) Lü"),
+    "沈": ("shěn", "(surname) Shen"),
+    "姚": ("yáo", "(surname) Yao"),
+    "卢": ("lú", "(surname) Lu"),
+    "崔": ("cuī", "(surname) Cui"),
+    "谭": ("tán", "(surname) Tan"),
+    "汪": ("wāng", "(surname) Wang"),
+    "薛": ("xuē", "(surname) Xue"),
+    "阎": ("yán", "(surname) Yan"),
+    "邹": ("zōu", "(surname) Zou"),
+    "郝": ("hǎo", "(surname) Hao"),
+    "邵": ("shào", "(surname) Shao"),
+    "贾": ("jiǎ", "(surname) Jia"),
+    "杜": ("dù", "(surname) Du"),
+    "韦": ("wéi", "(surname) Wei"),
+    "邱": ("qiū", "(surname) Qiu"),
+    "孟": ("mèng", "(surname) Meng"),
+    "尹": ("yǐn", "(surname) Yin"),   # its traditional form is written 么: keep 么's entry off it
+    "大理": ("Dà lǐ", "Dali (city)"),
+    # -- Characters whose everyday reading lost to a rare one (著/乾 are the
+    #    traditional forms of 着/干 in burned-in traditional subtitles)
+    "著": ("zhe", "-ing"),
+    "乾": ("gān", "dry"),
+    "将": ("jiāng", "will / going to"),
+    "呗": ("bei", "(obviously)"),
+    "么": ("me", "(question suffix)"),
+    # -- Single CC-CEDICT entry whose first-listed sense is rare in speech
+    "让": ("ràng", "let / make"),
+    "不会": ("bù huì", "won't / can't"),
+    "不想": ("bù xiǎng", "don't want"),
+    "请": ("qǐng", "please / invite"),
+    "棒": ("bàng", "great / stick"),
+    "比较": ("bǐ jiào", "fairly / compare"),
+    "张": ("zhāng", "sheet / open"),
+    "特别": ("tè bié", "especially"),
+    "当然": ("dāng rán", "of course"),
+    "带": ("dài", "bring / take"),
+    "厉害": ("lì hai", "awesome / fierce"),
+    "挺": ("tǐng", "quite"),
+    "时": ("shí", "time"),
+    "酷": ("kù", "cool"),
+    "塔": ("tǎ", "tower"),
+    "沙": ("shā", "sand"),
+    "鸡": ("jī", "chicken"),
+    "呃": ("è", "uh / er"),
+    "装": ("zhuāng", "pretend / load"),
+    "还有": ("hái yǒu", "also / still have"),
+    "调号": ("diào hào", "tone mark"),
+    # -- Senses the compressor can't extract cleanly
+    "打": ("dǎ", "hit / do"),
+    "起来": ("qǐ lai", "get up / -up"),
+    "耶": ("yē", "yay"),
+    "对我来说": ("duì wǒ lái shuō", "for me"),
+    "同行": ("tóng háng", "same trade"),
 }
 
 
@@ -341,6 +427,8 @@ def _strip_sense(s: str) -> str:
     low = s.lower()
     if low.startswith("lit. "):
         return _strip_sense(s[5:])
+    if low.startswith("fig. "):
+        return _strip_sense(s[5:])
     if low.startswith("to "):
         s = s[3:]
     elif low.startswith("not to "):
@@ -348,17 +436,53 @@ def _strip_sense(s: str) -> str:
     return s.strip(" ,;:.-")
 
 
+_RUNON_TAIL = _TAIL_WORDS | {"that", "which", "when", "into", "about", "than", "upon",
+                             "over", "cannot", "can't", "is", "are", "be"}
+
+# Words that say nothing on their own once the rest of the sense is cut away
+_EMPTY_STUBS = frozenset(
+    ("go", "be", "do", "get", "put", "set", "make", "have", "give", "come", "let",
+     "keep", "hold", "send", "turn", "bring", "take", "the", "one's", "a", "an")
+)
+
+
 def _cap(s: str) -> str:
     """Cut to MAX_SHORT at a word boundary, never ending on a dangling function word."""
-    if len(s) <= MAX_SHORT:
+    if len(s) <= MAX_SHORT + 1:          # one character over is not worth a cut
         return s
-    words = s[: MAX_SHORT + 1].split(" ")[:-1]
+    # Whole words only, as many as fit
+    words: list[str] = []
+    for w in s.split(" "):
+        if len(" ".join(words + [w])) > MAX_SHORT:
+            break
+        words.append(w)
+    if not words:                       # a single word longer than the limit
+        return s[:MAX_SHORT].rstrip()
+    n_fit = len(words)
+    whole = " ".join(words).rstrip(" ,;:.-/")
+    # Drop dangling function words ("wait for" -> "wait")
     while words and words[-1].lower().strip(",;:") in _TAIL_WORDS:
         words.pop()
     out = " ".join(words).rstrip(" ,;:.-/")
     if out.count("(") > out.count(")"):
         out = out[: out.rfind("(")].rstrip(" ,;:.-/")
-    return out if len(out) >= 3 else s[:MAX_SHORT].rstrip()
+    if len(words) >= 2 or len(words) == n_fit or (
+        len(out) >= 3 and out.lower() not in _EMPTY_STUBS
+    ):
+        return out
+    # Only a stub is left ("go on an inspection tour" -> "go", "the characteristics
+    # ..." -> "the"): take as many whole words as fit a little over the limit, so the
+    # phrase reaches its noun ("put on an intravenous drip"), then trim dangling words.
+    acc: list[str] = []
+    for w in s.split(" "):
+        if acc and len(" ".join(acc + [w])) > MAX_SHORT + 8:
+            break
+        acc.append(w)
+    while acc and acc[-1].lower().strip(",;:") in _RUNON_TAIL:
+        acc.pop()
+    if len(acc) > len(words):
+        return " ".join(acc).rstrip(" ,;:.-/")
+    return out if len(out) >= 3 else whole
 
 
 def compress_gloss(full_gloss: str) -> str:
@@ -366,22 +490,52 @@ def compress_gloss(full_gloss: str) -> str:
     if not full_gloss:
         return ""
     senses = full_gloss.split(";")
+    capped = ""          # first sense, shortened, if nothing fits whole
+    looked_ahead = False
     for chunk in senses:
         # Drop (...) notes BEFORE splitting on ',' so commas inside notes can't split a sense
         body = _PAREN_RE.sub("", chunk)
         candidates: list[str] = []
         for piece in body.split(","):
             raw = piece.strip()
+            if raw.endswith("…"):
+                # Gloss cut off by the data build ("malicious i…"): drop the partial word
+                raw = raw[:-1].rsplit(" ", 1)[0] if " " in raw else ""
+                if " " not in raw:      # a lone leftover word ("Mr", "and") says nothing
+                    raw = ""
             if not raw or _JUNK_SENSE_RE.match(raw) or _CJK_RE.search(raw):
                 continue
             cleaned = _strip_sense(raw)
             if len(cleaned) >= 2 and any(c.isalpha() for c in cleaned):
                 candidates.append(cleaned)
+        if candidates and capped and len(candidates) > 1:
+            # Looked-ahead sense split by commas: its pieces are fragments ("the
+            # older, the wiser" -> "the older"), so show it whole or not at all
+            whole = ", ".join(candidates)
+            return whole if len(whole) <= MAX_SHORT + 4 else capped
         if candidates:
             if len(candidates[0]) <= MAX_SHORT:
                 return candidates[0]
             fits = [c for c in candidates[:3] if len(c) <= MAX_SHORT]
-            return min(fits, key=len) if fits else _cap(candidates[0])
+            if fits:
+                return min(fits, key=len)
+            if capped:
+                # The next sense didn't fit whole either: keep the first, shortened
+                return capped
+            capped = _cap(candidates[0])
+            if not _RESTATED_RE.search(chunk) and not _KIN_RE.search(candidates[0]):
+                return capped
+            # The first sense is a literal/colloquial/idiom wording or a kinship
+            # description that the next sense restates plainly ("(coll.) paternal
+            # grandfather; grandpa", "to turn peril into safety (idiom); to avert
+            # disaster"). Elsewhere the next sense is a different meaning
+            # (后天 "day after tomorrow; life after birth"), so only look ahead here.
+            looked_ahead = True
+            continue
+        if looked_ahead:
+            return capped
+    if capped:
+        return capped
     # Sense that is nothing but a note, e.g. "(ape)", "(exclamatory particle)"
     for chunk in senses:
         if _PAREN_RE.sub("", chunk).strip(" ,;:.-"):
@@ -391,10 +545,26 @@ def compress_gloss(full_gloss: str) -> str:
             c = _strip_sense(inner[0])
             if c and not _CJK_RE.search(c) and not _JUNK_SENSE_RE.match(c):
                 return "(" + _cap(c)[: MAX_SHORT - 2] + ")"
+    # Characters that are only (or, once junk is gone, only) a surname
+    for chunk in senses:
+        m = _SURNAME_RE.match(_PAREN_RE.sub("", chunk))
+        if m:
+            return "(surname) " + m.group(1)
+    # Pure measure words ("classifier for vehicles") would otherwise show nothing
+    for chunk in senses:
+        m = _CLASSIFIER_RE.match(_PAREN_RE.sub("", chunk))
+        if m:
+            noun = _strip_sense(m.group(1))
+            if noun and not _CJK_RE.search(noun):
+                return "(counter: " + _cap(noun) + ")"
     return ""
 
 
-_REF_TARGET_RE = re.compile(r"(?:form of|variant of|same as|see(?: also)?)\s*([\u4e00-\u9fff|]+)")
+_REF_TARGET_RE = re.compile(
+    r"(?:form of|variant of|same as|equivalent of|see(?: also)?)\s*([\u4e00-\u9fff|]+)"
+)
+DIALECT_EQUIV_RE = re.compile(r"^\s*dialectal equivalent of\s*[\u4e00-\u9fff|]+")
+USED_IN_RE = re.compile(r"used in\s*([\u4e00-\u9fff|]+)")
 
 
 def referenced_words(full_gloss: str) -> list[str]:

@@ -113,6 +113,11 @@ class PersonalDictionary:
                 " lemma TEXT NOT NULL, form TEXT NOT NULL, PRIMARY KEY(lemma, form))"
             )
             db.execute("CREATE INDEX IF NOT EXISTS words_lemma ON words(lemma)")
+            # Covering index for form prefix search (хочу -> хотеть), ё folded to е.
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS forms_fold_lemma "
+                "ON forms(replace(form, 'ё', 'е'), lemma)"
+            )
 
             # 1-off unrecognized OCR noise quarantine
             db.execute(
@@ -293,6 +298,18 @@ class PersonalDictionary:
             ).fetchall()
         return sorted(rows, key=lambda r: (r[0] != lemma, r[0]))
 
+    def lemmas_for_form(self, prefix: str) -> set[str]:
+        """Lemmas with any form starting with `prefix` (lowercase, ё already folded to е)."""
+        if not prefix:
+            return set()
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT DISTINCT lemma FROM forms "
+                "WHERE replace(form, 'ё', 'е') >= ? AND replace(form, 'ё', 'е') < ?",
+                (prefix, prefix + "￿"),
+            ).fetchall()
+        return {r[0] for r in rows}
+
     # -- writes --------------------------------------------------------------
     def _store_forms_locked(self, lemma: str, seen: str | None = None) -> None:
         forms = {lemma}
@@ -420,40 +437,44 @@ class PersonalDictionary:
             return new_known
 
     def tokenize_for_transcript(self, text: str) -> list[list[WordToken]]:
-        """Build per-row rich WordTokens (lemma, gloss, known) off the GUI thread."""
+        """Build per-row rich WordTokens (lemma, gloss, known) off the GUI thread.
+
+        Lock-free: reads only in-memory caches (single dict gets, atomic under the
+        GIL), so the OCR worker never waits on a dict-writer SQLite commit or on the
+        GUI enriching dictionary-panel rows.
+        """
         rows_out: list[list[WordToken]] = []
-        with self._lock:
-            for line in text.split("\n"):
-                row_tokens: list[WordToken] = []
-                for raw in line.split():
-                    m = RU_WORD_RE.search(raw)
-                    if m is not None:
-                        core = m.group(0).lower()
-                        lem = self._word_to_lemma.get(core) or lemmatize(core)
-                        g = self.glossary.lookup_with_morph(lem, get_morph())
-                        row_tokens.append(
-                            WordToken(
-                                surface=raw,
-                                lemma=lem,
-                                short_gloss=g.short_gloss if g else "",
-                                full_gloss=g.full_gloss if g else "",
-                                accented=g.accented if g else lem,
-                                known=bool(self._known_cache.get(lem, False)),
-                                is_russian=True,
-                                prefix_base=self.find_prefix_base(lem),
-                            )
+        for line in text.split("\n"):
+            row_tokens: list[WordToken] = []
+            for raw in line.split():
+                m = RU_WORD_RE.search(raw)
+                if m is not None:
+                    core = m.group(0).lower()
+                    lem = self._word_to_lemma.get(core) or lemmatize(core)
+                    g = self.glossary.lookup_with_morph(lem, get_morph())
+                    row_tokens.append(
+                        WordToken(
+                            surface=raw,
+                            lemma=lem,
+                            short_gloss=g.short_gloss if g else "",
+                            full_gloss=g.full_gloss if g else "",
+                            accented=g.accented if g else lem,
+                            known=bool(self._known_cache.get(lem, False)),
+                            is_russian=True,
+                            prefix_base=self.find_prefix_base(lem),
                         )
-                    else:
-                        row_tokens.append(
-                            WordToken(
-                                surface=raw,
-                                lemma="",
-                                short_gloss="",
-                                full_gloss="",
-                                accented="",
-                                known=True,
-                                is_russian=False,
-                            )
+                    )
+                else:
+                    row_tokens.append(
+                        WordToken(
+                            surface=raw,
+                            lemma="",
+                            short_gloss="",
+                            full_gloss="",
+                            accented="",
+                            known=True,
+                            is_russian=False,
                         )
-                rows_out.append(row_tokens)
+                    )
+            rows_out.append(row_tokens)
         return rows_out

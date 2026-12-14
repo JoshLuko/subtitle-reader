@@ -13,16 +13,19 @@ import queue
 import threading
 import time
 
+import cv2
 import numpy as np
 from PyQt5.QtCore import QMutex, QMutexLocker, QThread, pyqtSignal
 
 from .capture import Rect, ScreenCapture
 from .dictionary import PersonalDictionary, WordToken
-from .gate import ChangeGate
+from .gate import ChangeGate, _peak_tile_density
 from .ocr import OcrEngine
 from .region import RegionManager
 from .rules import (
     clean_line,
+    fold_twins,
+    line_key,
     has_cyrillic,
     is_player_ui,
     known_word_ratio,
@@ -43,6 +46,7 @@ log = logging.getLogger("russian_v3")
 diag_log = logging.getLogger("russian_v3.diag")
 if not diag_log.handlers:
     diag_log.addHandler(logging.NullHandler())
+_SETTLE_SLACK_K = np.ones((3, 3), np.uint8)
 
 
 _CYR_LOOKALIKE = frozenset("ABCEHKMOPTXacepoxyëёmkbrun")  # m=м k=к b=ь r=г u=и n=п
@@ -98,6 +102,7 @@ class PipelineWorker(QThread):
     SLOW_OCR_CONFIRM_MS = 450.0             # Skip marginal confirm re-reads on slow Pi frames
     CONFIRM_DELAY_S = 0.18                  # Fast cleanup pass for initial messy frames
     GROWTH_COALESCE_S = 0.24                # Batch rapid rolling-caption word appends into 1 read
+    SETTLE_FRAMES = 3                       # Checks text-like strokes must hold still before a re-read
 
     def __init__(
         self,
@@ -123,6 +128,54 @@ class PipelineWorker(QThread):
         self._last_read_end_mono: float | None = None
         self._dict_q: queue.Queue[str | None] = queue.Queue()
         self._dict_thread: threading.Thread | None = None
+        self._last_fed_key = ""
+        self._reset_settle()
+
+    # -- settle re-read ------------------------------------------------------
+    # After a read finds no subtitle, the gate sleeps until strokes appear outside what
+    # that frame showed. A subtitle that lands inside those strokes (a short line replacing
+    # a longer one, a line uncovered after a seek/overlay frame read empty) never wakes it.
+    # So when text-like strokes hold still for SETTLE_FRAMES checks, read once more.
+    # Only strokes present in every one of those checks count, so a moving background
+    # (audience, panning scene) drops out. One extra read per empty read the gate
+    # triggered: the extra read's own empty result never arms another.
+    def _reset_settle(self) -> None:
+        self._settle_armed = False
+        self._settle_hist: list[np.ndarray] = []
+        self._retry_pending = False
+
+    def _arm_settle(self) -> None:
+        self._settle_armed = True
+        self._settle_hist = []
+
+    def _settle_due(self, verdict) -> bool:
+        if not self._settle_armed:
+            return False
+        strokes = verdict.strokes
+        if (
+            verdict.reason != "empty"
+            or strokes is None
+            or verdict.presence < self.gate.presence_threshold
+        ):
+            # No text-like strokes left on screen: nothing to re-read
+            self._reset_settle()
+            return False
+        if self._settle_hist and self._settle_hist[-1].shape != strokes.shape:
+            self._settle_hist = []
+        self._settle_hist.append(strokes)
+        if len(self._settle_hist) > self.SETTLE_FRAMES:
+            self._settle_hist.pop(0)
+        if len(self._settle_hist) < self.SETTLE_FRAMES:
+            return False
+        # Strokes that stayed in place (1 px slack) through every check
+        core = strokes.copy()
+        for prev in self._settle_hist[:-1]:
+            core &= cv2.dilate(prev.astype(np.uint8), _SETTLE_SLACK_K) > 0
+        if _peak_tile_density(core.astype(np.uint8) * 255) < self.gate.presence_threshold:
+            return False
+        self._settle_armed = False  # the one extra read for this empty read
+        self._settle_hist = []
+        return True
 
     def _start_dict_writer(self) -> None:
         if self._dict_thread is not None and self._dict_thread.is_alive():
@@ -188,12 +241,16 @@ class PipelineWorker(QThread):
         with QMutexLocker(self._mutex):
             self._build_ocr_state()
             self.engine.reset_cache()
+            self._reset_settle()
+            self._last_fed_key = ""
 
     def clear_stream(self) -> None:
         with QMutexLocker(self._mutex):
             self.stream.reset()
             self.gate.reset()
             self.engine.reset_cache()
+            self._reset_settle()
+            self._last_fed_key = ""
             self.static_filter.reset()
             self.profile.reset()
 
@@ -203,6 +260,7 @@ class PipelineWorker(QThread):
             r = self.region_mgr.set_manual(rect)
             self.gate.reset()
             self.engine.reset_cache()
+            self._reset_settle()
             self.capture.cancel_prefetch()
             if (r.w, r.h) != (prev.w, prev.h):
                 self.profile.reset()
@@ -213,6 +271,7 @@ class PipelineWorker(QThread):
             r = self.region_mgr.nudge(dx, dy)
             self.gate.reset()
             self.engine.reset_cache()
+            self._reset_settle()
             self.capture.cancel_prefetch()
             return r
 
@@ -242,7 +301,7 @@ class PipelineWorker(QThread):
             t0 = time.perf_counter()
             if self._paused:
                 self.capture.cancel_prefetch()
-                QThread.msleep(150 if self.capture.is_wayland else self.CADENCE_MS)
+                QThread.msleep(150 if self.capture.uses_grim_subprocess else self.CADENCE_MS)
                 continue
             step_state = "empty"
             try:
@@ -258,7 +317,7 @@ class PipelineWorker(QThread):
         self.status_changed.emit("Stopped")
 
     def _sleep_rest(self, t0: float, step_state: str = "empty") -> None:
-        if self.capture.is_wayland:
+        if self.capture.uses_grim_subprocess:
             if step_state == "empty":
                 QThread.msleep(self.WAYLAND_EMPTY_SLEEP_MS)
                 return
@@ -282,7 +341,11 @@ class PipelineWorker(QThread):
 
         # Check if a fade-in confirm retry is due
         confirm_due = bool(self._pending_confirm_at and now >= self._pending_confirm_at)
-        if not verdict.should_ocr and not confirm_due:
+        retry_due = (not verdict.should_ocr) and (not confirm_due) and self._settle_due(verdict)
+        self._retry_pending = retry_due
+        if retry_due:
+            diag_log.info("SETTLE re-read: screen held still after a read with no subtitle")
+        if not verdict.should_ocr and not confirm_due and not retry_due:
             if verdict.reason == "empty":
                 self._flush_empty(now)
             self._publish_area(crop_rect)
@@ -305,6 +368,7 @@ class PipelineWorker(QThread):
         t_ocr = time.perf_counter()
         bgr = self.capture.to_bgr(crop_raw)
         frame_hw = (bgr.shape[0], bgr.shape[1])
+        self.capture.prefetch(crop_rect)
         boxes = self.engine.read(bgr)
         ocr_ms = (time.perf_counter() - t_ocr) * 1000.0
         for b in boxes:
@@ -348,13 +412,27 @@ class PipelineWorker(QThread):
                 strokes=verdict.strokes,
                 frame_shape=frame_hw,
             )
+            if not self._retry_pending:
+                self._arm_settle()
+            self._retry_pending = False
             self._flush_empty(now)
             return "empty"
 
         cleaned_rows: list[str] = []
+        row_char_confs: list[list[float]] = []
         used_scores: list[float] = []
         surviving_ids: set[int] = set()
         surviving_rects: list[tuple[float, float, float, float]] = []
+
+        def _row_nonspace_confs(r_boxes: list[OcrBox]) -> list[float]:
+            out_c: list[float] = []
+            for b in r_boxes:
+                if b.char_confs and len(b.char_confs) == len(b.text):
+                    out_c.extend(float(c) for ch, c in zip(b.text, b.char_confs) if not ch.isspace())
+                else:
+                    out_c.extend(float(b.score) for ch in b.text if not ch.isspace())
+            return out_c
+
         for row in rows:
             if self.lang == "zh":
                 parts: list[str] = []
@@ -372,6 +450,7 @@ class PipelineWorker(QThread):
                 cl = clean_zh_line("".join(parts))
                 if cl and not is_player_ui(cl) and not is_zh_player_ui(cl):
                     cleaned_rows.append(cl)
+                    row_char_confs.append(_row_nonspace_confs(row))
                     used_scores.extend(b.score for b in row)
                     surviving_ids.update(id(b) for b in row)
                     surviving_rects.extend((b.x0, b.y0, b.x1, b.y1) for b in row)
@@ -384,6 +463,7 @@ class PipelineWorker(QThread):
                 cl = clean_line(joined, self.dictionary.glossary, cyr_hint=True)
                 if cl and not is_player_ui(cl):
                     cleaned_rows.append(cl)
+                    row_char_confs.append(_row_nonspace_confs(row))
                     used_scores.extend(b.score for b in row)
                     surviving_ids.update(id(b) for b in row)
                     surviving_rects.extend((b.x0, b.y0, b.x1, b.y1) for b in row)
@@ -410,6 +490,9 @@ class PipelineWorker(QThread):
                 strokes=verdict.strokes,
                 frame_shape=frame_hw,
             )
+            if not self._retry_pending:
+                self._arm_settle()
+            self._retry_pending = False
             self._flush_empty(now)
             return "empty"
 
@@ -430,7 +513,26 @@ class PipelineWorker(QThread):
             frame_shape=frame_hw,
         )
 
-        updates = self.stream.feed(text, min_conf, ratio, now)
+        was_retry = self._retry_pending
+        self._reset_settle()
+        fed_key = fold_twins(line_key(text))
+        if was_retry and StaticFilter._keys_match(fed_key, self._last_fed_key):
+            # The re-read found the line already in the transcript (the empty read was a
+            # passing overlay/seek frame): don't add it again.
+            self._emit_diag(
+                outcome="held",
+                ocr_ms=ocr_ms,
+                started_mono=started_mono,
+                cleaned_rows=cleaned_rows,
+                surviving_ids=surviving_ids,
+                all_boxes=boxes,
+                min_conf=min_conf,
+                ratio=ratio,
+            )
+            return "held"
+        self._last_fed_key = fed_key
+
+        updates = self.stream.feed(text, min_conf, ratio, now, row_char_confs=row_char_confs)
         ui_actions = [u.action for u in updates if u.action != "dict_only"]
         if not updates:
             self._emit_diag(

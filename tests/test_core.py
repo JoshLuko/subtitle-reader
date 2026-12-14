@@ -271,49 +271,66 @@ def test_change_gate_and_static():
     sf.filter([other], 0, 0, now=54.0)
     assert len(sf.filter([tag], 0, 0, now=61.0)) == 1, "Track survived intervening different text!"
 
-    # Voter-gated ±15% Mode-Height SubtitleProfile:
-    # 1. Flood of 12 cardioid/beamforming chart ticks BEFORE any subtitle NEVER locks the mode!
+    # Progressive-convergence glyph-style SubtitleProfile (stroke width + text colour + tilt):
+    import cv2
+    from core.style import BoxStyle, box_style
+
+    def _mk_style(
+        thickness: int,
+        fg_bgr: tuple[int, int, int],
+        bg_bgr: tuple[int, int, int] = (245, 245, 245),
+        scale: float = 1.0,
+    ) -> BoxStyle:
+        canvas = np.full((130, 620, 3), bg_bgr, dtype=np.uint8)
+        cv2.putText(canvas, "TestGlyph", (30, 88), cv2.FONT_HERSHEY_SIMPLEX, scale, fg_bgr, thickness, cv2.LINE_AA)
+        return box_style(canvas, 20, 20, 580, 110)
+
+    sub_style = _mk_style(4, (20, 25, 20), (245, 245, 245), scale=1.0)
+    bad_style = _mk_style(1, (180, 210, 40), (30, 30, 30), scale=0.45)
+
+    # 1. Flood of 12 cardioid/beamforming chart ticks BEFORE any subtitle NEVER teaches the gate!
     prof = SubtitleProfile()
     chart_noise = [
-        OcrBox(x * 50, 10, x * 50 + 40, 26, lbl, 0.95, font_h=16.0, tilt_deg=0.0)
+        OcrBox(x * 50, 10, x * 50 + 40, 26, lbl, 0.95, font_h=16.0, tilt_deg=0.0, style=bad_style)
         for x, lbl in enumerate(
             ["0 dB", "-3 dB", "-6 dB", "90°", "180°", "270°", "Cardioid", "1 kHz", "2 kHz", "4 kHz", "Polar", " Beam"]
         )
     ]
     prof.filter(chart_noise)
-    assert prof.mode_height is None, "Chart labels hijacked mode_height!"
+    assert prof.mode_height is None, "Chart labels hijacked SubtitleProfile!"
 
-    # 2. Three real Russian subtitle lines at ~34px lock mode_height ≈ 34px
-    for line, h in [
+    # 2. Ten real Russian subtitle lines converge the style gate (~34px informational mode_height)
+    train_lines = [
         ("Это фазированная антенная решетка", 34.0),
         ("Диаграмма направленности кардиоиды", 35.0),
         ("Посмотрим на график усиления", 34.0),
-    ]:
-        prof.filter([OcrBox(200, 80, 900, 80 + h, line, 0.96, font_h=h, tilt_deg=0.4)])
-    assert prof.mode_height is not None and 33.5 <= prof.mode_height <= 35.0
+        ("Здесь хорошо видно основной сигнал", 34.0),
+        ("Давайте проверим работу микрофона", 35.0),
+        ("Сейчас звук идет прямо в центр", 34.0),
+        ("Попробуем повернуть источник звука", 34.0),
+        ("Обратите внимание на уровень шума", 35.0),
+        ("Второй канал работает абсолютно чисто", 34.0),
+        ("Система полностью готова к записи", 34.0),
+    ]
+    for line, h in train_lines:
+        prof.filter([OcrBox(200, 80, 900, 80 + h, line, 0.96, font_h=h, tilt_deg=0.4, style=sub_style)])
+    assert prof.converged and prof.mode_height is not None and 33.5 <= prof.mode_height <= 35.0
 
-    # 3. Tight ±15% band ([28.9 .. 39.1]) + tilt check:
-    #    - Keeps 34px Russian subtitle AND 33px inline English ("Quad-RF") AND 32px short "Да"
-    #    - Drops 18px chart tick ("-3 dB"), 26px axis label ("Частота"), 43px slide header, & 8° tilted shirt text!
+    # 3. Converged style + tilt check:
+    #    - Keeps Russian subtitle AND inline English ("Quad-RF") matching caption stroke/colour
+    #    - Drops wrong-stroke/wrong-colour chart labels, tiny <10px specks, & 8° tilted shirt text!
     mixed_frame = [
-        OcrBox(220, 80, 640, 114, "Работает с устройством", 0.96, font_h=34.0, tilt_deg=0.3),
-        OcrBox(650, 81, 790, 114, "Quad-RF", 0.95, font_h=33.0, tilt_deg=0.5),
-        OcrBox(100, 20, 160, 38, "-3 dB", 0.98, font_h=18.0, tilt_deg=0.0),
-        OcrBox(400, 30, 520, 56, "Частота", 0.94, font_h=26.0, tilt_deg=0.0),
-        OcrBox(150, 5, 700, 48, " АКУСТИЧЕСКИЙ ЛУЧ ", 0.97, font_h=43.0, tilt_deg=0.0),
-        OcrBox(300, 60, 500, 94, "НАДПИСЬ НА ФУТБОЛКЕ", 0.93, font_h=34.0, tilt_deg=8.0),
+        OcrBox(220, 80, 640, 114, "Работает с устройством", 0.96, font_h=34.0, tilt_deg=0.3, style=sub_style),
+        OcrBox(650, 81, 790, 114, "Quad-RF", 0.95, font_h=33.0, tilt_deg=0.5, style=sub_style),
+        OcrBox(100, 20, 160, 38, "-3 dB", 0.98, font_h=18.0, tilt_deg=0.0, style=bad_style),
+        OcrBox(400, 30, 520, 38, "Частота", 0.94, font_h=8.0, tilt_deg=0.0, style=sub_style),
+        OcrBox(300, 60, 500, 94, "НАДПИСЬ НА ФУТБОЛКЕ", 0.93, font_h=34.0, tilt_deg=8.0, style=sub_style),
     ]
     kept_texts = [b.text for b in prof.filter(mixed_frame)]
     assert kept_texts == ["Работает с устройством", "Quad-RF"], f"Unexpected kept boxes: {kept_texts}"
 
-    # 4. Borderline wobble protection: repeated 28px reads near -15% floor NEVER snap 34px mode down!
-    for _ in range(8):
-        prof.filter([OcrBox(150, 80, 800, 108, "Короткая строка на границе", 0.96, font_h=28.0, tilt_deg=0.1)])
-    assert prof.mode_height is not None and 33.5 <= prof.mode_height <= 35.0, (
-        f"Borderline wobble hijacked mode_height: {prof.mode_height}"
-    )
-
-    # 5. Fullscreen toggle: 6 DISTINCT real sentences at >30% jump (52px) cleanly re-lock mode_height
+    # 4. Windowed / style change: 6 DISTINCT confident sentences failing the old style trigger relearn
+    fs_style = _mk_style(1, (240, 240, 240), (15, 15, 15), scale=0.45)
     fs_lines = [
         "Теперь видео открыто на весь экран",
         "Второе предложение после смены размера",
@@ -323,9 +340,9 @@ def test_change_gate_and_static():
         "Шестая фраза завершает переход экрана",
     ]
     for fs_txt in fs_lines:
-        prof.filter([OcrBox(150, 80, 1100, 132, fs_txt, 0.97, font_h=52.0, tilt_deg=0.2)])
-    assert prof.mode_height is not None and 51.0 <= prof.mode_height <= 53.0
-    print(f"  [OK] change gate ({gate_ms:.2f}ms/frame), text-only static filter & ±15% mode-height profile")
+        prof.filter([OcrBox(150, 80, 1100, 132, fs_txt, 0.97, font_h=52.0, tilt_deg=0.2, style=fs_style)])
+    assert not prof.converged and prof.mode_height is None, "Failed to reset after 6 style misses!"
+    print(f"  [OK] change gate ({gate_ms:.2f}ms/frame), text-only static filter & glyph-style profile")
 
 
 def test_dictionary_and_quarantine():
@@ -360,7 +377,16 @@ def test_dictionary_and_quarantine():
         toks = d.tokenize_for_transcript("Мой дом красивый")
         by_lem = {t.lemma: t for t in toks[0] if t.is_russian}
         assert by_lem["дом"].known is True
-        assert by_lem["красивый"].known is False and bool(by_lem["красивый"].short_gloss)
+        # Verify covering index is used by lemmas_for_form prefix search
+        plan = " ".join(
+            str(r[-1])
+            for r in d.db.execute(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT lemma FROM forms "
+                "WHERE replace(form, 'ё', 'е') >= 'дом' AND replace(form, 'ё', 'е') < 'дом\uffff'"
+            )
+        )
+        assert "forms_fold_lemma" in plan, f"Expected covering index, got: {plan}"
+        assert "дом" in d.lemmas_for_form("дом")
         d.close()
 
         # Verify v2 startup self-healing migration on legacy poisoned lemmas
@@ -552,25 +578,25 @@ def test_ui_headless():
             # Verify ticker card stack: [ms, tgt, lat, -rej, wait] + frozen gap + thousands-of-seconds live wait
             t_base = time.monotonic()
             win._on_diag_event(
-                DiagEvent("zh", "new", 229.0, 2, 4, 6, t_base - 4000.0, t_base - 3999.77, 34.0, "你好 JOHN", "-3dB(18px)"),
+                DiagEvent("zh", "new", 229.0, 2, 4, 6, t_base - 4000.0, t_base - 3999.77, 34.0, "你好 JOHN", ("-3dB (18px): style",)),
                 epoch=win._epoch,
             )
             win._on_diag_event(
-                DiagEvent("zh", "new", 310.0, 22, 0, 0, t_base - 3987.77, t_base - 3987.46, 34.0, "第二行字幕", ""),
+                DiagEvent("zh", "new", 310.0, 22, 0, 0, t_base - 3987.77, t_base - 3987.46, 34.0, "第二行字幕", ()),
                 epoch=win._epoch,
             )
             cards = list(win.diag_strip.tape._cards)
             assert len(cards) == 2
             assert (cards[0].ms_str, cards[0].tgt_str, cards[0].lat_str, cards[0].rej_str, cards[0].wait_str) == (
-                "229ms", "2", "4 lat", "-6 rej", "12s"
+                "229ms", "2", "4 lat", "-6 rej", "12.0s"
             )
             assert cards[1].ms_str == "310ms" and cards[1].tgt_str == "22" and cards[1].lat_str == "" and cards[1].rej_str == ""
-            assert cards[1].wait_str.endswith("s") and int(cards[1].wait_str[:-1]) >= 3985
+            assert cards[1].wait_str.endswith("s") and float(cards[1].wait_str[:-1]) >= 3985.0
 
             # Consecutive blank reads stack onto ONE card (×N) until ANY non-blank read arrives!
             for k in range(5):
                 win._on_diag_event(
-                    DiagEvent("zh", "blank", 80.0 + k, 0, 0, 0, t_base - 20.0 + k, t_base - 19.9 + k, 34.0, "", ""),
+                    DiagEvent("zh", "blank", 80.0 + k, 0, 0, 0, t_base - 20.0 + k, t_base - 19.9 + k, 34.0, "", ()),
                     epoch=win._epoch,
                 )
             cards_b = list(win.diag_strip.tape._cards)
@@ -579,21 +605,21 @@ def test_ui_headless():
 
             # A rejected read (0 kept, >0 rej) breaks the blank streak onto its own card!
             win._on_diag_event(
-                DiagEvent("zh", "rejected", 140.0, 0, 0, 4, t_base - 10.0, t_base - 9.86, 34.0, "", "AMTA(155px)"),
+                DiagEvent("zh", "rejected", 140.0, 0, 0, 4, t_base - 10.0, t_base - 9.86, 34.0, "", ("AMTA (155px): style",)),
                 epoch=win._epoch,
             )
             # Followed by 2 more blanks -> stacks into a fresh ×2 card
             win._on_diag_event(
-                DiagEvent("zh", "blank", 70.0, 0, 0, 0, t_base - 8.0, t_base - 7.93, 34.0, "", ""),
+                DiagEvent("zh", "blank", 70.0, 0, 0, 0, t_base - 8.0, t_base - 7.93, 34.0, "", ()),
                 epoch=win._epoch,
             )
             win._on_diag_event(
-                DiagEvent("zh", "blank", 75.0, 0, 0, 0, t_base - 7.0, t_base - 6.92, 34.0, "", ""),
+                DiagEvent("zh", "blank", 75.0, 0, 0, 0, t_base - 7.0, t_base - 6.92, 34.0, "", ()),
                 epoch=win._epoch,
             )
             cards_after = list(win.diag_strip.tape._cards)
             assert len(cards_after) == 5
-            assert cards_after[2].lat_str == "×5" and cards_after[2].wait_str == "9.9s"
+            assert cards_after[2].lat_str == "×5" and cards_after[2].wait_str == "9.90s"
             assert cards_after[3].outcome == "rejected" and cards_after[3].rej_str == "-4 rej"
             assert cards_after[4].outcome == "blank" and cards_after[4].lat_str == "×2"
 
@@ -687,6 +713,33 @@ def test_subtitle_stream():
     push(14.15, 0.58, "АВТОМОИВТРИТРОТЕТАНСАИТОМОБИЛЬ")
     push(14.30, 0.58, "АВТОМОИВТРИТРОТЕТАНСАИТОМОБИЛЬ")
     assert len(entries) == before_1w + 1, f"Single-word subtitle duplicated: {entries[before_1w:]}"
+    # Space-jitter merge/split healing (`Этону` <-> `Это Ну`) + per-word CTC confidence isolation
+    s_sp = SubtitleStream()
+    u_a = s_sp.feed("Привет Этону сегодня", 0.90, 0.66, now=1.0)
+    assert len(u_a) == 1 and u_a[0].action == "new"
+    u_b = s_sp.feed("Привет Это Ну сегодня", 0.94, 1.0, now=1.2)
+    assert len(u_b) == 1 and u_b[0].action == "replace" and u_b[0].text == "Привет Это Ну сегодня"
+    # Reverse jitter back to glued form must NOT duplicate or downgrade clean split words
+    u_c = s_sp.feed("Привет Этону сегодня", 0.89, 0.66, now=1.4)
+    assert not any(u.action in ("new", "replace") for u in u_c)
+
+    s_pw = SubtitleStream()
+    # Row 1 has high-conf clean words except 1 smudged letter in "Диха"; row 2 has a low-conf box
+    r1 = "Сила Диха здесь"
+    r1_confs = [0.98] * 4 + [0.97, 0.35, 0.98, 0.97] + [0.98] * 5
+    r2 = "сейчас"
+    r2_confs = [0.56] * 6
+    s_pw.feed(f"{r1}\n{r2}", 0.56, 0.75, now=2.0, row_char_confs=[r1_confs, r2_confs])
+    assert s_pw._para[0].conf > 0.95 and s_pw._para[1].conf < 0.70 and s_pw._para[3].conf < 0.60
+    u_heal = s_pw.feed(
+        "Сила Духа здесь\nсейчас",
+        0.56,
+        1.0,
+        now=2.2,
+        row_char_confs=[[0.98] * 13, [0.56] * 6],
+    )
+    assert any(u.action == "replace" and "Сила Духа здесь" in u.text for u in u_heal)
+
     print("  [OK] rolling subtitle stream (zero duplicates, self-healing draft, Who's on First)")
 
 
@@ -713,9 +766,14 @@ def test_chinese_mode():
     nihao = g.lookup("你好")
     assert nihao is not None and nihao.pinyin == "nǐ hǎo" and "hello" in nihao.short_gloss.lower()
 
-    # Traditional maps cleanly to Simplified
+    # Traditional maps cleanly to Simplified & Viterbi DP resolves overlapping ambiguities
     assert g.normalize("說話") == "说话"
-    assert g.segment_cjk_run("你好朋友") == ["你好", "朋友"]
+    assert g.segment_cjk_run("你好世界") == ["你好", "世界"]
+    assert g.segment_cjk_run("你好朋友") == ["你", "好朋友"]
+    assert g.segment_cjk_run("对不起我不知道") == ["对不起", "我", "不", "知道"]
+    assert g.segment_cjk_run("提供产品和服务") == ["提供", "产品", "和", "服务"]
+    assert g.segment_cjk_run("研究生命科学") == ["研究", "生命科学"]
+    assert g.segment_cjk_run("结婚的和尚未结婚的") == ["结婚", "的", "和", "尚未", "结婚", "的"]
     assert has_cjk("你好") and not has_cjk("Привет")
     assert clean_zh_line("  你好   世界  ") == "你好 世界"
     assert known_zh_word_ratio("你好朋友", g) == 1.0

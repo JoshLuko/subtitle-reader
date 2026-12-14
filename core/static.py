@@ -47,6 +47,7 @@ class OcrBox:
     style: BoxStyle | None = None                          # glyph measurements (core/style.py)
     keyed_cache: dict = field(default_factory=dict, repr=False)   # colour -> keyed Measure
     reject_reason: str = ""                                # why a filter dropped it (diagnostics tooltip)
+    char_confs: tuple[float, ...] = field(default=(), repr=False) # per-char CTC probs aligned to `text`
 
     @property
     def width(self) -> float:
@@ -251,6 +252,7 @@ class SubtitleProfile:
     # (tolerance when gate opens, tolerance once converged)
     STROKE_TOL = (0.70, 0.40)     # relative to learned stroke width
     TEXT_TOL = (120.0, 70.0)      # BGR distance from learned text colour
+    MAX_EMPHASIS_SCALE = 1.5      # enlarged captions: stroke may grow with height, up to this factor
 
     def __init__(self, is_real_subtitle=None):
         self._is_real_subtitle = is_real_subtitle or _looks_like_real_subtitle
@@ -359,7 +361,7 @@ class SubtitleProfile:
             return "ok"
         cands = [m] + ([b.style.dark, b.style.light] if b.style else [])
         # Emphasis / enlarged captions: stroke grows with text size
-        scale = max(1.0, b.effective_h / g["h"]) if g.get("h") else 1.0
+        scale = min(self.MAX_EMPHASIS_SCALE, max(1.0, b.effective_h / g["h"])) if g.get("h") else 1.0
         if any(self._stroke_ok(c, g) or self._stroke_ok(c, g, scale) for c in cands):
             return "fallback"
         return "fail"

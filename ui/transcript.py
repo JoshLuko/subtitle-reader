@@ -24,6 +24,7 @@ from core.dictionary import WordToken
 
 
 MAX_ENTRIES = 2000
+TRIM_SLACK = 200        # trim back to MAX_ENTRIES only once this many extra entries pile up
 _FONT_FAMILY = "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans"
 PAD_X = 14
 PAD_Y = 12
@@ -108,7 +109,8 @@ class InterlinearTranscript(QAbstractScrollArea):
         else:
             # "new" or "scroll" (only novel lines are passed in for "scroll")
             self._entries.append(_TranscriptEntry(text, token_rows))
-            if len(self._entries) > MAX_ENTRIES:
+            if len(self._entries) > MAX_ENTRIES + TRIM_SLACK:
+                # Batched trim: one full relayout per TRIM_SLACK new entries, not per entry
                 self._entries = self._entries[-MAX_ENTRIES:]
                 self._relayout()
             else:
@@ -363,13 +365,22 @@ class InterlinearTranscript(QAbstractScrollArea):
                 head = f"<b>{tok.lemma}</b> · {tok.accented}"
             else:
                 head = f"<b>{tok.accented or tok.lemma}</b>"
+            if self._lang == "zh":
+                from core.zh.glossary import shared_zh_glossary
+                forms = {tok.surface, *shared_zh_glossary().alt_forms(tok.surface)}
+                alts = sorted(forms - {tok.lemma})
+                if alts:
+                    head += f" <span style='color:#8d99aa;'>({' / '.join(alts)})</span>"
             parts = [head]
             if tok.full_gloss:
                 parts.append(tok.full_gloss)
             if tok.prefix_base:
                 parts.append(f"<i>base: {tok.prefix_base}</i>")
             parts.append(f"<span style='color:#8d99aa;'>{status}</span>")
-            QToolTip.showText(event.globalPos(), "<br>".join(parts), self)
+            # Tooltips use the desktop font (Nunito Sans, no CJK glyphs) -> name a CJK fallback
+            tip = ("<span style=\"font-family:'Nunito Sans','DejaVu Sans','Droid Sans Fallback';\">"
+                   + "<br>".join(parts) + "</span>")
+            QToolTip.showText(event.globalPos(), tip, self)
         else:
             if self._hovered_lemma:
                 self._hovered_lemma = ""

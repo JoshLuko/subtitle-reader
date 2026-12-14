@@ -93,6 +93,28 @@ class StreamUpdate:
     new_dict_words: list[str]
 
 
+def _slice_token_confs(
+    tokens: list[str], char_confs: list[float] | None, fallback: float
+) -> list[float]:
+    """Map non-whitespace character CTC probabilities onto segmented word tokens."""
+    if not tokens:
+        return []
+    if not char_confs:
+        return [fallback] * len(tokens)
+    lens = [max(1, sum(1 for ch in t if not ch.isspace())) for t in tokens]
+    tot_tok = sum(lens)
+    tot_c = len(char_confs)
+    out: list[float] = []
+    acc = 0
+    for ln in lens:
+        s = min(tot_c - 1, (acc * tot_c) // tot_tok)
+        e = max(s + 1, min(tot_c, ((acc + ln) * tot_c + tot_tok - 1) // tot_tok))
+        sub = char_confs[s:e]
+        out.append(0.5 * (min(sub) + (sum(sub) / len(sub))))
+        acc += ln
+    return out
+
+
 class SubtitleStream:
     """Continuous rolling-caption deduplicator and draft/commit manager."""
 
@@ -108,12 +130,14 @@ class SubtitleStream:
         self._recent_committed: deque[str] = deque(maxlen=self.WINDOW_WORDS)
         self._has_live_ui_entry = False
         self._empty_since: float | None = None
+        self._last_novel = 0          # words appended to `_para` by the latest update
 
     def reset(self) -> None:
         self._para.clear()
         self._recent_committed.clear()
         self._has_live_ui_entry = False
         self._empty_since = None
+        self._last_novel = 0
 
     # -- public lifecycle ----------------------------------------------------
     def on_empty(self, now: float) -> list[str]:
@@ -140,6 +164,7 @@ class SubtitleStream:
         conf: float,
         ratio: float,
         now: float,
+        row_char_confs: list[list[float]] | None = None,
     ) -> list[StreamUpdate]:
         """Process one cleaned OCR frame and return 0, 1, or 2 ordered UI updates."""
         if not text.strip():
@@ -152,14 +177,34 @@ class SubtitleStream:
         if self._para and conf < 0.50 and ratio < 0.45:
             return []
 
+        rows = text.split("\n")
+        aligned_row_confs: list[list[float] | None]
+        if row_char_confs and len(row_char_confs) == len(rows):
+            aligned_row_confs = list(row_char_confs)
+        elif row_char_confs:
+            # Cross-line hyphen stitch merged two rows: redistribute proportionally across rows
+            flat = [c for rc in row_char_confs for c in rc]
+            row_lens = [max(1, sum(1 for ch in r if not ch.isspace())) for r in rows]
+            tot_r = sum(row_lens)
+            aligned_row_confs = []
+            acc_r = 0
+            for rl in row_lens:
+                s = min(len(flat), (acc_r * len(flat)) // tot_r) if flat else 0
+                e = min(len(flat), ((acc_r + rl) * len(flat) + tot_r - 1) // tot_r) if flat else 0
+                aligned_row_confs.append(flat[s:e] if e > s else None)
+                acc_r += rl
+        else:
+            aligned_row_confs = [None] * len(rows)
+
         obs: list[_StreamWord] = []
-        for row_idx, row in enumerate(text.split("\n")):
+        for row_idx, row in enumerate(rows):
             if self.lang == "zh" and hasattr(self.glossary, "tokenize_words"):
                 row_toks = self._zh_tokens(row)
             else:
                 row_toks = row.split()
+            tok_confs = _slice_token_confs(row_toks, aligned_row_confs[row_idx], conf)
             first_kept_in_row = True
-            for tok in row_toks:
+            for tok, w_conf in zip(row_toks, tok_confs):
                 k = _word_key(tok)
                 if self.lang == "zh" and k and hasattr(self.glossary, "fold_chars"):
                     k = self.glossary.fold_chars(k)
@@ -177,7 +222,7 @@ class SubtitleStream:
                     _StreamWord(
                         surface=tok,
                         key=k,
-                        conf=conf,
+                        conf=w_conf,
                         known=tok_known,
                         line_break_before=first_kept_in_row,
                     )
@@ -214,16 +259,34 @@ class SubtitleStream:
         # Fuzzy semi-global tail alignment against the reference window
         alignment, pmap, para_offset_in_ref, para_start_idx = _aligned()
 
+        # A junk tail appended on the previous frame (graphic text beside the line, e.g.
+        # 打拋豬 -> 打拋豬人) makes the next clean read look like a new subtitle. If the
+        # words added last frame were never seen again, retry without them.
+        trimmed = False
+        if alignment is None and self._para and self._last_novel > 0:
+            fresh = 0
+            for w in reversed(self._para[-self._last_novel:]):
+                if w.seen_frames != 1:
+                    break
+                fresh += 1
+            if 0 < fresh < len(self._para):
+                saved = self._para[-fresh:]
+                del self._para[-fresh:]
+                alignment, pmap, para_offset_in_ref, para_start_idx = _aligned()
+                if alignment is None:
+                    self._para.extend(saved)
+                    pmap = [i for i, w in enumerate(self._para) if w.key]
+                else:
+                    trimmed = True
+                    self._last_novel = 0
 
         if alignment is not None:
             keyed_pairs, keyed_consumed = alignment
             matched_pairs = [(r, omap[o]) for r, o in keyed_pairs]
             obs_consumed = omap[keyed_consumed - 1] + 1 if keyed_consumed > 0 else 0
-            changed_draft = False
-
             # 1. Self-heal a messy low-confidence tail span in `_para` when a cleaner frame
             #    anchors on both sides (instant messy-first display, clean-up on next frame!)
-            changed_draft = False
+            changed_draft = trimmed
             spliced = False
             first_r, first_o = matched_pairs[0]
             last_r, last_o = matched_pairs[-1]
@@ -234,17 +297,27 @@ class SubtitleStream:
             ):
                 p_first = pmap[para_start_idx + (first_r - para_offset_in_ref)]
                 p_last = pmap[para_start_idx + (last_r - para_offset_in_ref)]
-                if 0 <= p_first < p_last < len(self._para):
+                if 0 <= p_first <= p_last < len(self._para):
                     old_span = self._para[p_first : p_last + 1]
                     new_span = obs[first_o : last_o + 1]
                     min_old_conf = min(w.conf for w in old_span)
+                    min_new_conf = min(w.conf for w in new_span)
                     old_known = sum(1 for w in old_span if w.known) / float(len(old_span))
                     new_known = sum(1 for w in new_span if w.known) / float(len(new_span))
-                    if (
-                        min_old_conf < 0.72
-                        and conf >= min_old_conf + 0.12
+                    low_conf_heal = (
+                        p_first < p_last
+                        and min_old_conf < 0.72
+                        and min_new_conf >= min_old_conf + 0.12
                         and new_known >= old_known
-                        and [w.surface for w in old_span] != [w.surface for w in new_span]
+                    )
+                    space_split_heal = (
+                        len(new_span) > len(old_span)
+                        and new_known > old_known
+                        and all(w.known for w in new_span)
+                        and "".join(w.key for w in old_span) == "".join(w.key for w in new_span)
+                    )
+                    if (low_conf_heal or space_split_heal) and (
+                        [w.surface for w in old_span] != [w.surface for w in new_span]
                     ):
                         old_counted = {w.key for w in old_span if w.counted}
                         for w in new_span:
@@ -286,7 +359,7 @@ class SubtitleStream:
             novel = obs[obs_consumed:]
             if novel:
                 # Filter out single-char low-confidence trailing noise before appending
-                while len(novel) > 0 and len(novel[-1].key) <= 1 and not novel[-1].known and conf < 0.78:
+                while len(novel) > 0 and len(novel[-1].key) <= 1 and not novel[-1].known and novel[-1].conf < 0.78:
                     novel.pop()
 
             if not novel and not changed_draft:
@@ -297,10 +370,11 @@ class SubtitleStream:
                 return []
 
             # Allow messy words onto the live screen immediately; only skip pure non-word specks
-            if novel and conf < 0.55 and not any(w.known for w in novel):
+            if novel and max(w.conf for w in novel) < 0.55 and not any(w.known for w in novel):
                 return []
 
             self._para.extend(novel)
+            self._last_novel = len(novel)
             return self._emit_after_append()
 
         # No overlap with active stream -> distinct new subtitle / scene / speaker!
@@ -320,6 +394,7 @@ class SubtitleStream:
             self._has_live_ui_entry = False
 
         self._para.extend(obs)
+        self._last_novel = 0
         dict_words = self._harvest_stable_dict_words()
         self._has_live_ui_entry = True
         updates.append(StreamUpdate("new", self._render_para(), dict_words))
@@ -377,6 +452,25 @@ class SubtitleStream:
                 if left > best:
                     best = left
                     move = 3
+                # 1-to-2 split (`Этону` -> `Это Ну`) and 2-to-1 merge (`Это Ну` -> `Этону`)
+                if j >= 2:
+                    sc_sp = _words_match_score(
+                        rk, obs_keys[j - 2] + ok, allow_prefix=is_ref_end
+                    )
+                    if sc_sp > 0:
+                        sp = dp[i - 1][j - 2] + sc_sp - 0.1
+                        if sp > best:
+                            best = sp
+                            move = 4
+                if i >= 2:
+                    sc_mg = _words_match_score(
+                        ref_keys[i - 2] + rk, ok, allow_prefix=is_ref_end
+                    )
+                    if sc_mg > 0:
+                        mg = dp[i - 2][j - 1] + sc_mg - 0.1
+                        if mg > best:
+                            best = mg
+                            move = 5
                 if best > dp[i][j]:
                     dp[i][j] = best
                     bt[i][j] = move
@@ -420,6 +514,22 @@ class SubtitleStream:
                     pairs.append((i - 1, j - 1))
                     matched_chars += min(len(rk), len(ok))
                 i -= 1
+                j -= 1
+            elif mv == 4 and j >= 2:
+                rk = ref_keys[i - 1]
+                ok2 = obs_keys[j - 2] + obs_keys[j - 1]
+                pairs.append((i - 1, j - 1))
+                pairs.append((i - 1, j - 2))
+                matched_chars += min(len(rk), len(ok2))
+                i -= 1
+                j -= 2
+            elif mv == 5 and i >= 2:
+                rk2 = ref_keys[i - 2] + ref_keys[i - 1]
+                ok = obs_keys[j - 1]
+                pairs.append((i - 1, j - 1))
+                pairs.append((i - 2, j - 1))
+                matched_chars += min(len(rk2), len(ok))
+                i -= 2
                 j -= 1
             elif mv == 2:
                 i -= 1
@@ -583,8 +693,14 @@ class SubtitleStream:
         """Count words that are no longer at the tentative typing edge."""
         out: list[str] = []
         n = len(self._para)
+        # Words appended by the latest frame wait for a second sighting: a junk tail
+        # (graphic text beside the line) gets trimmed on the next frame and must never
+        # reach the dictionary. Real words are counted one append later or on flush.
+        fresh_from = n - min(self._last_novel, n)
         for idx, w in enumerate(self._para):
             if w.counted:
+                continue
+            if idx >= fresh_from and w.seen_frames < 2:
                 continue
             is_trailing = (idx == n - 1)
             # Trailing token waits until either another word follows it OR it's a high-conf known word seen >=2x

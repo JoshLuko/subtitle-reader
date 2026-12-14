@@ -13,6 +13,15 @@ import os
 from .capture import Rect
 
 
+def write_settings(path: str, data: dict) -> None:
+    """Write settings.json atomically (temp file + rename): a crash or power loss
+    mid-write can never leave a truncated file that silently resets language/area."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
 class RegionManager:
     def __init__(self, monitor: Rect, settings_path: str | None = None):
         self.monitor = monitor
@@ -66,7 +75,6 @@ class RegionManager:
             for legacy_key in ("manual", "manual_zh", "rect_zh"):
                 data.pop(legacy_key, None)
             data["rect"] = list(self._rect.as_tuple())
-            with open(self._settings_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            write_settings(self._settings_path, data)
         except Exception:  # noqa: BLE001
             pass

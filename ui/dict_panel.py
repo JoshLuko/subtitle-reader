@@ -36,8 +36,15 @@ class DictionaryPanel(QWidget):
         self.show_unknown = True
         self.defined_only = False
         self._query = ""
+        self._query_bare = ""
+        self._form_hits: set[str] = set()
+        # lemma -> (row text lowercased, accent-folded row text without spaces), made once per paint.
+        self._search_text: dict[str, tuple[str, str]] = {}
+        self.sort_mode = "alpha"  # "alpha" | "freq"
         self._items: dict[str, QTreeWidgetItem] = {}
-        self._order: list[str] = []
+        # Sorted keys, parallel to the tree's top-level rows; _keys maps lemma -> its key.
+        self._order: list[tuple] = []
+        self._keys: dict[str, tuple] = {}
 
         self._bold = QFont()
         self._bold.setBold(True)
@@ -92,7 +99,7 @@ class DictionaryPanel(QWidget):
     def _row_label(self, fam: FamilyRow) -> str:
         parts = [fam.lemma]
         if fam.short_gloss:
-            parts.append(f"— {fam.short_gloss}")
+            parts.append(f"· {fam.short_gloss}")
         if fam.prefix_base:
             parts.append(f"[↳ {fam.prefix_base}]")
         return " ".join(parts)
@@ -120,12 +127,16 @@ class DictionaryPanel(QWidget):
             return False
         if not self._query:
             return True
-        lemma = (it.data(1, Qt.UserRole) or "").lower()
-        text = it.text(1).lower()
-        if self._query in lemma or self._query in text:
+        lemma = it.data(1, Qt.UserRole) or ""
+        if lemma in self._form_hits:
             return True
-        q_bare = self._fold_accents(self._query).replace(" ", "")
-        return bool(q_bare) and q_bare in self._fold_accents(text).replace(" ", "")
+        st = self._search_text.get(lemma)
+        if st is None:
+            return False
+        text, bare = st
+        if self._query in text:
+            return True
+        return bool(self._query_bare) and self._query_bare in bare
 
     def _make(self, fam: FamilyRow) -> QTreeWidgetItem:
         it = QTreeWidgetItem(["", "", ""])
@@ -140,9 +151,15 @@ class DictionaryPanel(QWidget):
     def _paint(self, it: QTreeWidgetItem, fam: FamilyRow) -> None:
         it.setText(0, self.CHECK if fam.known else self.DASH)
         it.setForeground(0, QColor("#4fd08a" if fam.known else "#f2c46d"))
-        it.setText(1, self._row_label(fam))
+        label = self._row_label(fam)
+        it.setText(1, label)
+        self._search_text[fam.lemma] = (
+            label.lower(),
+            self._fold_accents(label).replace(" ", ""),
+        )
         it.setForeground(1, QColor("#c8d3e0" if fam.known else "#eef3fa"))
         it.setText(2, f"{fam.nforms} ({fam.tally})")
+        it.setData(2, Qt.UserRole, int(fam.tally or 0))
         it.setData(0, Qt.UserRole, bool(fam.known))
         it.setData(0, Qt.UserRole + 1, bool(fam.short_gloss))
         tip = self._row_tooltip(fam)
@@ -151,12 +168,52 @@ class DictionaryPanel(QWidget):
         it.setToolTip(2, tip)
         it.setHidden(not self._matches_filter(it))
 
+    @staticmethod
+    def _alpha_key(lemma: str) -> tuple:
+        # ё files with е (Russian dictionary order); raw lemma breaks ties deterministically.
+        return (lemma.lower().replace("ё", "е"), lemma)
+
+    def _sort_key(self, lemma: str, tally: int) -> tuple:
+        if self.sort_mode == "freq":
+            return (-tally, *self._alpha_key(lemma))
+        return self._alpha_key(lemma)
+
+    def set_sort(self, mode: str) -> None:
+        if mode not in ("alpha", "freq") or mode == self.sort_mode:
+            return
+        self.sort_mode = mode
+        self.tree.setUpdatesEnabled(False)
+        try:
+            # One bulk removal (a single rowsRemoved), with no current index left to chase:
+            # per-row takes made Qt re-layout and re-measure every row after each one (O(n²)).
+            self._drop_current()
+            for it in self.tree.invisibleRootItem().takeChildren():
+                if it.childCount():
+                    it.takeChildren()
+            for lem, it in self._items.items():
+                self._keys[lem] = self._sort_key(lem, it.data(2, Qt.UserRole) or 0)
+            lems = sorted(self._items, key=self._keys.__getitem__)
+            self._order = [self._keys[l] for l in lems]
+            self.tree.addTopLevelItems([self._items[l] for l in lems])
+            self._reapply_filters()
+        finally:
+            self.tree.setUpdatesEnabled(True)
+
+    def _drop_current(self) -> None:
+        # The view never selects, but a click still sets a current index; removing that row
+        # makes Qt move it and scrollTo() it, forcing a full layout of every row.
+        sm = self.tree.selectionModel()
+        if sm is not None and sm.currentIndex().isValid():
+            sm.clearCurrentIndex()
+
     def set_dictionary(self, dictionary) -> None:
         self.d = dictionary
         self.search.blockSignals(True)
         self.search.clear()
         self.search.blockSignals(False)
         self._query = ""
+        self._query_bare = ""
+        self._form_hits = set()
         self._build()
 
     def _build(self) -> None:
@@ -164,14 +221,19 @@ class DictionaryPanel(QWidget):
         try:
             self.tree.clear()
             self._items.clear()
+            self._search_text.clear()
             self._order.clear()
+            self._keys.clear()
             fams = self.d.families()
+            for fam in fams:
+                self._keys[fam.lemma] = self._sort_key(fam.lemma, fam.tally or 0)
+            fams.sort(key=lambda f: self._keys[f.lemma])
             items = []
             for fam in fams:
                 it = self._make(fam)
                 self._items[fam.lemma] = it
                 items.append(it)
-            self._order = [(-f.tally, f.lemma) for f in fams]
+            self._order = [self._keys[f.lemma] for f in fams]
             self.tree.addTopLevelItems(items)
             for it in items:
                 it.setHidden(not self._matches_filter(it))
@@ -208,19 +270,41 @@ class DictionaryPanel(QWidget):
             if fam is None:
                 continue
             it = self._items.get(lem)
-            sort_key = (-fam.tally, lem)
+            sort_key = self._sort_key(lem, fam.tally or 0)
             if it is None:
                 it = self._make(fam)
                 idx = bisect.bisect_left(self._order, sort_key)
                 self._order.insert(idx, sort_key)
+                self._keys[lem] = sort_key
                 self._items[lem] = it
                 self.tree.insertTopLevelItem(idx, it)
                 self._paint(it, fam)
-            else:
-                self._paint(it, fam)
-                if it.isExpanded():
-                    it.takeChildren()
-                    self._fill_children(it)
+                continue
+            old_key = self._keys.get(lem)
+            if old_key is not None and old_key != sort_key:
+                # Tally changed in frequency mode: move the row to its new slot.
+                old_idx = bisect.bisect_left(self._order, old_key)
+                if old_idx < len(self._order) and self._order[old_idx] == old_key:
+                    expanded = it.isExpanded()
+                    if expanded:
+                        it.takeChildren()
+                    self._drop_current()
+                    self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
+                    del self._order[old_idx]
+                    idx = bisect.bisect_left(self._order, sort_key)
+                    self._order.insert(idx, sort_key)
+                    self._keys[lem] = sort_key
+                    self.tree.insertTopLevelItem(idx, it)
+                    self._paint(it, fam)
+                    if expanded:
+                        self._fill_children(it)
+                        it.setExpanded(True)
+                    continue
+            self._keys[lem] = sort_key
+            self._paint(it, fam)
+            if it.isExpanded():
+                it.takeChildren()
+                self._fill_children(it)
 
     def set_filter(self, known: bool, unknown: bool, defined_only: bool | None = None) -> None:
         self.show_known = known
@@ -231,6 +315,13 @@ class DictionaryPanel(QWidget):
 
     def _on_search(self, text: str) -> None:
         self._query = text.strip().lower()
+        self._query_bare = self._fold_accents(self._query).replace(" ", "")
+        self._form_hits = set()
+        lookup = getattr(self.d, "lemmas_for_form", None)
+        if lookup is not None:
+            q_form = self._query.replace("\u0301", "").replace("ё", "е")
+            if len(q_form) >= 3:
+                self._form_hits = lookup(q_form)
         self._reapply_filters()
 
     def _reapply_filters(self) -> None:
@@ -253,3 +344,4 @@ class DictionaryPanel(QWidget):
         else:
             self._fill_children(item)
             item.setExpanded(True)
+        self._drop_current()
