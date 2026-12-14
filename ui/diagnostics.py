@@ -16,9 +16,13 @@ import html
 import re
 from dataclasses import dataclass
 import os
-import resource
 import sys
 import time
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 
 from PyQt5.QtCore import QPoint, QRect, Qt, QTimer
 from PyQt5.QtGui import QColor, QCursor, QFont, QPainter
@@ -65,8 +69,38 @@ def _read_rss_mb() -> float:
                 return (pages * os.sysconf("SC_PAGE_SIZE")) / 1048576.0
         except Exception:  # noqa: BLE001
             pass
-    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return (ru / 1048576.0) if sys.platform == "darwin" else (ru / 1024.0)
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            k32 = ctypes.windll.kernel32
+            fn = getattr(k32, "K32GetProcessMemoryInfo", None) or ctypes.windll.psapi.GetProcessMemoryInfo
+            if fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                return float(pmc.WorkingSetSize) / 1048576.0
+        except Exception:  # noqa: BLE001
+            pass
+        return 0.0
+    if resource is not None:
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return (ru / 1048576.0) if sys.platform == "darwin" else (ru / 1024.0)
+    return 0.0
 
 
 def _proc_cpu_seconds() -> float:

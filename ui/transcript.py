@@ -73,7 +73,7 @@ class InterlinearTranscript(QAbstractScrollArea):
         self._word_font = QFont(_FONT_FAMILY, 18)
         self._gloss_font = QFont(_FONT_FAMILY, 10)
         if hasattr(self._word_font, "setFamilies"):
-            fams = ["Segoe UI", "DejaVu Sans", "Droid Sans Fallback", "Noto Sans CJK SC"]
+            fams = ["Segoe UI", "DejaVu Sans", "Microsoft YaHei", "Droid Sans Fallback", "Noto Sans CJK SC"]
             self._word_font.setFamilies(fams)
             self._gloss_font.setFamilies(fams)
         self._word_fm = QFontMetrics(self._word_font)
@@ -276,7 +276,7 @@ class InterlinearTranscript(QAbstractScrollArea):
         if not self._layouts:
             f = QFont(_FONT_FAMILY, 13)
             if hasattr(f, "setFamilies"):
-                f.setFamilies(["Segoe UI", "DejaVu Sans", "Droid Sans Fallback"])
+                f.setFamilies(["Segoe UI", "DejaVu Sans", "Microsoft YaHei", "Droid Sans Fallback"])
             p.setFont(f)
             p.setPen(QColor("#5b6676"))
             waiting_msg = (
@@ -377,9 +377,13 @@ class InterlinearTranscript(QAbstractScrollArea):
             if tok.prefix_base:
                 parts.append(f"<i>base: {tok.prefix_base}</i>")
             parts.append(f"<span style='color:#8d99aa;'>{status}</span>")
-            # Tooltips use the desktop font (Nunito Sans, no CJK glyphs) -> name a CJK fallback
-            tip = ("<span style=\"font-family:'Nunito Sans','DejaVu Sans','Droid Sans Fallback';\">"
-                   + "<br>".join(parts) + "</span>")
+            # Tooltips use the desktop font (e.g. Nunito Sans on Pi, no CJK glyphs) -> name CJK fallbacks
+            tip = (
+                "<span style=\"font-family:'Segoe UI','Nunito Sans','DejaVu Sans',"
+                "'Microsoft YaHei','Droid Sans Fallback';\">"
+                + "<br>".join(parts)
+                + "</span>"
+            )
             QToolTip.showText(event.globalPos(), tip, self)
         else:
             if self._hovered_lemma:

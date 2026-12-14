@@ -82,7 +82,7 @@ class DictionaryPanel(QWidget):
         self.tree.setColumnWidth(0, 28)
 
         self.setStyleSheet(
-            'QWidget { font-family:"Segoe UI", "DejaVu Sans", "Droid Sans Fallback", sans-serif; }'
+            'QWidget { font-family:"Segoe UI", "DejaVu Sans", "Microsoft YaHei", "Droid Sans Fallback", sans-serif; }'
         )
         self.tree.setStyleSheet(
             "QTreeWidget { background:#141920; border:1px solid #2b3440;"

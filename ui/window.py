@@ -36,7 +36,7 @@ from .transcript import InterlinearTranscript
 
 
 STYLE = """
-QWidget { background:#101318; color:#e6ebf2; font-family:"Segoe UI", "DejaVu Sans", "Droid Sans Fallback", sans-serif; }
+QWidget { background:#101318; color:#e6ebf2; font-family:"Segoe UI", "DejaVu Sans", "Microsoft YaHei", "Droid Sans Fallback", sans-serif; }
 QPushButton {
     background:#1b222c; border:1px solid #2b3543; border-radius:6px;
     padding:5px 11px; font-size:13px; color:#dde5f0;
