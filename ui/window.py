@@ -431,45 +431,47 @@ class MainWindow(QWidget):
         panel.setObjectName("StatsPanel")
         panel.setStyleSheet(
             "#StatsPanel { background:#0d1015; border:1px solid #222b36; border-radius:6px; }"
-            "#StatsPanel QLabel { background:transparent; border:none; font-size:12px; color:#9aa6b8; }"
+            "#StatsPanel QLabel { background:#141a22; border:1px solid #242e3b; border-radius:4px;"
+            " padding:3px 8px; font-size:11px; color:#9aa6b8; }"
         )
-        grid = QVBoxLayout(panel)
-        grid.setContentsMargins(10, 8, 10, 8)
-        grid.setSpacing(4)
+        row = QHBoxLayout(panel)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(6)
 
-        row1 = QHBoxLayout()
-        row1.setSpacing(12)
-        self._lbl_stat_total = QLabel("Total: 0")
-        self._lbl_stat_total.setStyleSheet("color:#e6edf5; font-weight:600;")
-        self._lbl_stat_coverage = QLabel("Coverage: 0.0%")
-        self._lbl_stat_coverage.setStyleSheet("color:#62d0ff; font-weight:600;")
-        self._lbl_stat_coverage.setToolTip("Percentage of all word sightings that are known words")
-        row1.addWidget(self._lbl_stat_total)
-        row1.addStretch(1)
-        row1.addWidget(self._lbl_stat_coverage)
+        self._lbl_stat_total = QLabel("0 words")
+        self._lbl_stat_total.setStyleSheet(
+            "color:#e6edf5; font-weight:600; background:#141a22; border:1px solid #2a3646;"
+        )
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(12)
-        self._lbl_stat_known = QLabel("Known: 0 (0.0%)")
-        self._lbl_stat_known.setStyleSheet("color:#4fd08a;")
-        self._lbl_stat_unknown = QLabel("Unknown: 0 (0.0%)")
-        self._lbl_stat_unknown.setStyleSheet("color:#f2c46d;")
-        row2.addWidget(self._lbl_stat_known)
-        row2.addStretch(1)
-        row2.addWidget(self._lbl_stat_unknown)
+        self._lbl_stat_split = QLabel("0 known (0%) / 0 unknown (0%)")
+        self._lbl_stat_split.setTextFormat(Qt.RichText)
 
-        grid.addLayout(row1)
-        grid.addLayout(row2)
+        self._lbl_stat_coverage = QLabel("Coverage of Total Sightings: 0% · Session: 0%")
+        self._lbl_stat_coverage.setStyleSheet(
+            "color:#62d0ff; font-weight:600; background:#101c26; border:1px solid #1f3b4d;"
+        )
+
+        row.addWidget(self._lbl_stat_total)
+        row.addWidget(self._lbl_stat_split)
+        row.addStretch(1)
+        row.addWidget(self._lbl_stat_coverage)
         return panel
 
     def _update_counts(self) -> None:
         total, known, unknown, coverage = self.dictionary.stats()
         known_pct = (known / total * 100.0) if total > 0 else 0.0
         unknown_pct = (unknown / total * 100.0) if total > 0 else 0.0
-        self._lbl_stat_total.setText(f"Total: {total:,}")
-        self._lbl_stat_coverage.setText(f"Coverage: {coverage:.1f}%")
-        self._lbl_stat_known.setText(f"Known: {known:,} ({known_pct:.1f}%)")
-        self._lbl_stat_unknown.setText(f"Unknown: {unknown:,} ({unknown_pct:.1f}%)")
+        sess_cov = self.transcript.session_coverage()
+
+        self._lbl_stat_total.setText(f"{total:,} words")
+        self._lbl_stat_split.setText(
+            f"<span style='color:#4fd08a;font-weight:600;'>{known:,} known ({known_pct:.0f}%)</span>"
+            f" <span style='color:#5c6878;'>/</span> "
+            f"<span style='color:#f2c46d;font-weight:600;'>{unknown:,} unknown ({unknown_pct:.0f}%)</span>"
+        )
+        self._lbl_stat_coverage.setText(
+            f"Coverage of Total Sightings: {coverage:.0f}% · Session: {sess_cov:.0f}%"
+        )
 
     # -- preferences ---------------------------------------------------------
     def _load_ui_prefs(self) -> None:

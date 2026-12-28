@@ -148,6 +148,19 @@ class InterlinearTranscript(QAbstractScrollArea):
     def plain_text(self) -> str:
         return "\n\n".join(e.text for e in self._entries)
 
+    def session_coverage(self) -> float:
+        """Return percentage of word sightings in the current transcript that are known."""
+        total = 0
+        known = 0
+        for entry in self._entries:
+            for row in entry.token_rows:
+                for tok in row:
+                    if tok.is_russian:
+                        total += 1
+                        if tok.known:
+                            known += 1
+        return (known / total * 100.0) if total > 0 else 0.0
+
     def copy_all(self) -> None:
         QApplication.clipboard().setText(self.plain_text())
 
