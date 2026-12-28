@@ -221,6 +221,21 @@ class PersonalDictionary:
             except Exception:  # noqa: BLE001
                 pass
 
+    def stats(self) -> tuple[int, int, int, float]:
+        """Return (total_words, known_words, unknown_words, coverage_pct)."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT COUNT(*), "
+                "COALESCE(SUM(CASE WHEN known != 0 THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(tally), 0), "
+                "COALESCE(SUM(CASE WHEN known != 0 THEN tally ELSE 0 END), 0) "
+                "FROM families"
+            ).fetchone()
+        total, known, total_tally, known_tally = (int(x or 0) for x in row)
+        unknown = total - known
+        coverage = (known_tally / total_tally * 100.0) if total_tally > 0 else 0.0
+        return total, known, unknown, coverage
+
     # -- prefix / aspect variant linking -------------------------------------
     def find_prefix_base(self, lemma: str) -> str:
         """Detect if `lemma` is a prefixed/aspectual variant of an existing family.

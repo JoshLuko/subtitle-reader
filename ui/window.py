@@ -150,6 +150,13 @@ class MainWindow(QWidget):
         self.btn_dict.toggled.connect(self._on_show_dict)
         bar.addWidget(self.btn_dict)
 
+        self.btn_stats = QPushButton("Stats")
+        self.btn_stats.setCheckable(True)
+        self.btn_stats.setChecked(False)
+        self.btn_stats.setToolTip("Show vocabulary and sighting coverage statistics")
+        self.btn_stats.toggled.connect(self._on_show_stats)
+        bar.addWidget(self.btn_stats)
+
         root.addLayout(bar)
 
         # -- Precision targeting controls (X, Y, W, H + 15px D-pad) ----------
@@ -170,7 +177,18 @@ class MainWindow(QWidget):
 
         self.dict_panel = DictionaryPanel(dictionary)
         self.dict_panel.known_toggled.connect(self._on_dict_known_toggled)
-        self.splitter.addWidget(self.dict_panel)
+
+        self.stats_panel = self._build_stats_panel()
+        self.stats_panel.setVisible(False)
+
+        self._right_col = QWidget()
+        right_layout = QVBoxLayout(self._right_col)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(6)
+        right_layout.addWidget(self.dict_panel, 1)
+        right_layout.addWidget(self.stats_panel, 0)
+
+        self.splitter.addWidget(self._right_col)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([680, 340])
@@ -195,10 +213,6 @@ class MainWindow(QWidget):
         self.lbl_status = QLabel("Starting…")
         self.lbl_status.setStyleSheet("color:#7b8798; font-size:12px;")
         foot.addWidget(self.lbl_status, 1)
-
-        self.lbl_counts = QLabel("")
-        self.lbl_counts.setStyleSheet("color:#7b8798; font-size:12px;")
-        foot.addWidget(self.lbl_counts)
         root.addLayout(foot)
 
         self.diag_strip = DiagnosticsStrip(self)
@@ -341,12 +355,18 @@ class MainWindow(QWidget):
 
     def _on_show_dict(self, on: bool) -> None:
         self.dict_panel.setVisible(on)
+        self._right_col.setVisible(on or self.btn_stats.isChecked())
         self.btn_known.setVisible(on)
         self.btn_unknown.setVisible(on)
         self.btn_defined.setVisible(on)
         self.btn_sort_alpha.setVisible(on)
         self.btn_sort_freq.setVisible(on)
         self._save_ui_pref("show_dict", on)
+
+    def _on_show_stats(self, on: bool) -> None:
+        self.stats_panel.setVisible(on)
+        self._right_col.setVisible(on or self.btn_dict.isChecked())
+        self._save_ui_pref("show_stats", on)
 
     def _on_sort(self, _on: bool = False) -> None:
         mode = "freq" if self.btn_sort_freq.isChecked() else "alpha"
@@ -406,13 +426,50 @@ class MainWindow(QWidget):
         self.transcript.update_known(lemma, new_known)
         self._update_counts()
 
+    def _build_stats_panel(self) -> QWidget:
+        panel = QWidget(self)
+        panel.setObjectName("StatsPanel")
+        panel.setStyleSheet(
+            "#StatsPanel { background:#0d1015; border:1px solid #222b36; border-radius:6px; }"
+            "#StatsPanel QLabel { background:transparent; border:none; font-size:12px; color:#9aa6b8; }"
+        )
+        grid = QVBoxLayout(panel)
+        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setSpacing(4)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(12)
+        self._lbl_stat_total = QLabel("Total: 0")
+        self._lbl_stat_total.setStyleSheet("color:#e6edf5; font-weight:600;")
+        self._lbl_stat_coverage = QLabel("Coverage: 0.0%")
+        self._lbl_stat_coverage.setStyleSheet("color:#62d0ff; font-weight:600;")
+        self._lbl_stat_coverage.setToolTip("Percentage of all word sightings that are known words")
+        row1.addWidget(self._lbl_stat_total)
+        row1.addStretch(1)
+        row1.addWidget(self._lbl_stat_coverage)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(12)
+        self._lbl_stat_known = QLabel("Known: 0 (0.0%)")
+        self._lbl_stat_known.setStyleSheet("color:#4fd08a;")
+        self._lbl_stat_unknown = QLabel("Unknown: 0 (0.0%)")
+        self._lbl_stat_unknown.setStyleSheet("color:#f2c46d;")
+        row2.addWidget(self._lbl_stat_known)
+        row2.addStretch(1)
+        row2.addWidget(self._lbl_stat_unknown)
+
+        grid.addLayout(row1)
+        grid.addLayout(row2)
+        return panel
+
     def _update_counts(self) -> None:
-        k, u = self.dict_panel.counts()
-        if self.dict_panel.defined_only:
-            hidden = self.dict_panel.undefined_count()
-            self.lbl_counts.setText(f"Known: {k}  ·  Unknown: {u}  ({hidden} undefined hidden)")
-        else:
-            self.lbl_counts.setText(f"Known: {k}  ·  Unknown: {u}")
+        total, known, unknown, coverage = self.dictionary.stats()
+        known_pct = (known / total * 100.0) if total > 0 else 0.0
+        unknown_pct = (unknown / total * 100.0) if total > 0 else 0.0
+        self._lbl_stat_total.setText(f"Total: {total:,}")
+        self._lbl_stat_coverage.setText(f"Coverage: {coverage:.1f}%")
+        self._lbl_stat_known.setText(f"Known: {known:,} ({known_pct:.1f}%)")
+        self._lbl_stat_unknown.setText(f"Unknown: {unknown:,} ({unknown_pct:.1f}%)")
 
     # -- preferences ---------------------------------------------------------
     def _load_ui_prefs(self) -> None:
@@ -420,6 +477,7 @@ class MainWindow(QWidget):
         show_u = True
         defined_only = True
         show_dict = True
+        show_stats = False
         show_area = False
         show_diag = False
         interlinear = False
@@ -438,6 +496,8 @@ class MainWindow(QWidget):
                     show_u = data["show_unknown"]
                 if isinstance(data.get("show_dict"), bool):
                     show_dict = data["show_dict"]
+                if isinstance(data.get("show_stats"), bool):
+                    show_stats = data["show_stats"]
                 if isinstance(data.get("show_area"), bool):
                     show_area = data["show_area"]
                 if isinstance(data.get("show_diag"), bool):
@@ -452,6 +512,7 @@ class MainWindow(QWidget):
             (self.btn_unknown, show_u),
             (self.btn_defined, defined_only),
             (self.btn_dict, show_dict),
+            (self.btn_stats, show_stats),
             (self.btn_area, show_area),
             (self.btn_interlinear, interlinear),
             (self.btn_diag, show_diag),
@@ -469,6 +530,8 @@ class MainWindow(QWidget):
         self.controls.setVisible(show_area)
         self.tint.setVisible(show_area)
         self.dict_panel.setVisible(show_dict)
+        self.stats_panel.setVisible(show_stats)
+        self._right_col.setVisible(show_dict or show_stats)
         self.btn_known.setVisible(show_dict)
         self.btn_unknown.setVisible(show_dict)
         self.btn_defined.setVisible(show_dict)
