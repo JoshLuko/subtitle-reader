@@ -438,12 +438,12 @@ class MainWindow(QWidget):
         row.setContentsMargins(8, 6, 8, 6)
         row.setSpacing(6)
 
-        self._lbl_stat_total = QLabel("0 words")
+        self._lbl_stat_total = QLabel("0 Total Words")
         self._lbl_stat_total.setStyleSheet(
             "color:#e6edf5; font-weight:600; background:#141a22; border:1px solid #2a3646;"
         )
 
-        self._lbl_stat_split = QLabel("0 known (0%) / 0 unknown (0%)")
+        self._lbl_stat_split = QLabel("0 Known (0%) / 0 Unknown (0%)")
         self._lbl_stat_split.setTextFormat(Qt.RichText)
 
         self._lbl_stat_coverage = QLabel("Coverage of Total Sightings: 0% · Session: 0%")
@@ -452,6 +452,7 @@ class MainWindow(QWidget):
         )
 
         row.addWidget(self._lbl_stat_total)
+        row.addStretch(1)
         row.addWidget(self._lbl_stat_split)
         row.addStretch(1)
         row.addWidget(self._lbl_stat_coverage)
@@ -463,11 +464,11 @@ class MainWindow(QWidget):
         unknown_pct = (unknown / total * 100.0) if total > 0 else 0.0
         sess_cov = self.transcript.session_coverage()
 
-        self._lbl_stat_total.setText(f"{total:,} words")
+        self._lbl_stat_total.setText(f"{total:,} Total Words")
         self._lbl_stat_split.setText(
-            f"<span style='color:#4fd08a;font-weight:600;'>{known:,} known ({known_pct:.0f}%)</span>"
+            f"<span style='color:#4fd08a;font-weight:600;'>{known:,} Known ({known_pct:.0f}%)</span>"
             f" <span style='color:#5c6878;'>/</span> "
-            f"<span style='color:#f2c46d;font-weight:600;'>{unknown:,} unknown ({unknown_pct:.0f}%)</span>"
+            f"<span style='color:#f2c46d;font-weight:600;'>{unknown:,} Unknown ({unknown_pct:.0f}%)</span>"
         )
         self._lbl_stat_coverage.setText(
             f"Coverage of Total Sightings: {coverage:.0f}% · Session: {sess_cov:.0f}%"
