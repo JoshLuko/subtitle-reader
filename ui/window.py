@@ -146,6 +146,12 @@ class MainWindow(QWidget):
         self.btn_sort_alpha.setChecked(True)
         self.btn_sort_alpha.toggled.connect(self._on_sort)
 
+        self.btn_dict = QPushButton("Dictionary")
+        self.btn_dict.setCheckable(True)
+        self.btn_dict.setChecked(True)
+        self.btn_dict.toggled.connect(self._on_show_dict)
+        bar.addWidget(self.btn_dict)
+
         root.addLayout(bar)
 
         # -- Precision targeting controls (X, Y, W, H + 15px D-pad) ----------
@@ -465,6 +471,7 @@ class MainWindow(QWidget):
         show_k = True
         show_u = True
         defined_only = True
+        show_dict = True
         show_area = False
         show_diag = False
         interlinear = False
@@ -494,6 +501,7 @@ class MainWindow(QWidget):
             (self.btn_known, show_k),
             (self.btn_unknown, show_u),
             (self.btn_defined, defined_only),
+            (self.btn_dict, show_dict),
             (self.btn_area, show_area),
             (self.btn_interlinear, interlinear),
             (self.btn_diag, show_diag),
