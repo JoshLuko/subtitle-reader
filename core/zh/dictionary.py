@@ -95,6 +95,35 @@ class ChineseDictionary:
         coverage = (known_tally / total_tally * 100.0) if total_tally > 0 else 0.0
         return total, known, unknown, coverage
 
+    def core_coverage(self, keep_mass: float = 0.95) -> tuple[int, float]:
+        """Return (min_tally_threshold, coverage_pct) for the top `keep_mass` of sightings."""
+        with self._lock:
+            bands = self.db.execute(
+                "SELECT tally, "
+                "COALESCE(SUM(tally), 0), "
+                "COALESCE(SUM(CASE WHEN known != 0 THEN tally ELSE 0 END), 0) "
+                "FROM families GROUP BY tally ORDER BY tally ASC"
+            ).fetchall()
+        total_tally = sum(b[1] for b in bands)
+        if total_tally == 0:
+            return 1, 0.0
+        total_known_tally = sum(b[2] for b in bands)
+        noise_budget = (1.0 - keep_mass) * total_tally
+        cum_tally = 0
+        cum_known = 0
+        cutoff_k = 0
+        for t, band_tally, band_known in bands:
+            cum_tally += band_tally
+            cum_known += band_known
+            cutoff_k = t
+            if cum_tally >= noise_budget:
+                break
+        kept_tally = total_tally - cum_tally
+        kept_known = total_known_tally - cum_known
+        if kept_tally <= 0:
+            return 1, (total_known_tally / total_tally * 100.0)
+        return cutoff_k + 1, (kept_known / kept_tally * 100.0)
+
     def _entry_fields(self, lemma: str) -> tuple[str, str, str, str]:
         """Return (pinyin, panel_short_gloss, word_short_gloss, full_gloss) for a Chinese word."""
         e = self.glossary.lookup(lemma)

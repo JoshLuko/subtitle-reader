@@ -451,11 +451,18 @@ class MainWindow(QWidget):
             "color:#62d0ff; font-weight:600; background:#101c26; border:1px solid #1f3b4d;"
         )
 
+        self._lbl_stat_core = QLabel("Top 95% Sightings (≥1): 0.0%")
+        self._lbl_stat_core.setStyleSheet(
+            "color:#b794f4; font-weight:600; background:#191426; border:1px solid #35294d;"
+        )
+
         row.addWidget(self._lbl_stat_total)
         row.addStretch(1)
         row.addWidget(self._lbl_stat_split)
         row.addStretch(1)
         row.addWidget(self._lbl_stat_coverage)
+        row.addStretch(1)
+        row.addWidget(self._lbl_stat_core)
         return panel
 
     def _update_counts(self) -> None:
@@ -463,6 +470,7 @@ class MainWindow(QWidget):
         known_pct = (known / total * 100.0) if total > 0 else 0.0
         unknown_pct = (unknown / total * 100.0) if total > 0 else 0.0
         sess_cov = self.transcript.session_coverage()
+        min_k, core_cov = self.dictionary.core_coverage()
 
         self._lbl_stat_total.setText(f"{total:,} Total Words")
         self._lbl_stat_split.setText(
@@ -472,6 +480,12 @@ class MainWindow(QWidget):
         )
         self._lbl_stat_coverage.setText(
             f"Coverage of Total Sightings: {coverage:.0f}% · Session: {sess_cov:.0f}%"
+        )
+        self._lbl_stat_core.setText(f"Top 95% Sightings (≥{min_k}): {core_cov:.1f}%")
+        self._lbl_stat_core.setToolTip(
+            f"Coverage among words seen ≥{min_k} times, after dropping the bottom 5% of "
+            "total sightings (rare/one-off words and OCR noise). The threshold updates "
+            "automatically as your dictionary grows."
         )
 
     # -- preferences ---------------------------------------------------------
