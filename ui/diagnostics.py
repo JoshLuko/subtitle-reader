@@ -39,7 +39,6 @@ from PyQt5.QtWidgets import (
 from core.worker import DiagEvent
 
 
-MAX_CARDS = 300
 CARD_W = 58
 CARD_GAP = 4
 STRIDE = CARD_W + CARD_GAP
@@ -155,14 +154,14 @@ class _TickerTape(QAbstractScrollArea):
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self.viewport().setStyleSheet("background:#0d1015;")
-        self.setFixedHeight(92)
+        self.setFixedHeight(110)
 
         f_family = "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans"
         self._font_bold = QFont(f_family, 9)
         self._font_bold.setBold(True)
         self._font_reg = QFont(f_family, 9)
 
-        self._cards: deque[_Card] = deque(maxlen=MAX_CARDS)
+        self._cards: deque[_Card] = deque()
 
     def append_event(self, ev: DiagEvent) -> None:
         self._append_event(ev)
@@ -227,7 +226,6 @@ class _TickerTape(QAbstractScrollArea):
             total_ms=ev.ocr_ms,
         )
 
-        dropped_oldest = n_before == MAX_CARDS
         self._cards.append(card)
         self._sync_scrollbar()
 
@@ -238,7 +236,7 @@ class _TickerTape(QAbstractScrollArea):
             bar = self.horizontalScrollBar()
             old_val = bar.value()
             bar.setValue(bar.maximum())
-            if bar.value() != old_val or dropped_oldest:
+            if bar.value() != old_val:
                 # Qt scrolls existing pixels via blitting and only paints exposed strip
                 self.viewport().update()
                 return
