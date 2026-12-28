@@ -316,7 +316,13 @@ class SubtitleStream:
                         and all(w.known for w in new_span)
                         and "".join(w.key for w in old_span) == "".join(w.key for w in new_span)
                     )
-                    if (low_conf_heal or space_split_heal) and (
+                    dropped_word_heal = (
+                        p_first < p_last
+                        and len(new_span) > len(old_span)
+                        and min_new_conf >= 0.80
+                        and new_known >= old_known
+                    )
+                    if (low_conf_heal or space_split_heal or dropped_word_heal) and (
                         [w.surface for w in old_span] != [w.surface for w in new_span]
                     ):
                         old_counted = {w.key for w in old_span if w.counted}
