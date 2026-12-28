@@ -341,16 +341,6 @@ class MainWindow(QWidget):
             self.lbl_status.setText("Ready")
         self.btn_lang.setEnabled(True)
 
-    def _on_show_dict(self, on: bool) -> None:
-        self.dict_panel.setVisible(on)
-        self._right_col.setVisible(on)
-        self.btn_known.setVisible(on)
-        self.btn_unknown.setVisible(on)
-        self.btn_defined.setVisible(on)
-        self.btn_sort_alpha.setVisible(on)
-        self.btn_sort_freq.setVisible(on)
-        self._save_ui_pref("show_dict", on)
-
     def _on_sort(self, _on: bool = False) -> None:
         mode = "freq" if self.btn_sort_freq.isChecked() else "alpha"
         self.dict_panel.set_sort(mode)
@@ -491,8 +481,6 @@ class MainWindow(QWidget):
                     show_k = data["show_known"]
                 if isinstance(data.get("show_unknown"), bool):
                     show_u = data["show_unknown"]
-                if isinstance(data.get("show_dict"), bool):
-                    show_dict = data["show_dict"]
                 if isinstance(data.get("show_area"), bool):
                     show_area = data["show_area"]
                 if isinstance(data.get("show_diag"), bool):
@@ -522,13 +510,6 @@ class MainWindow(QWidget):
         self.transcript.set_interlinear(interlinear)
         self.controls.setVisible(show_area)
         self.tint.setVisible(show_area)
-        self.dict_panel.setVisible(show_dict)
-        self._right_col.setVisible(show_dict)
-        self.btn_known.setVisible(show_dict)
-        self.btn_unknown.setVisible(show_dict)
-        self.btn_defined.setVisible(show_dict)
-        self.btn_sort_alpha.setVisible(show_dict)
-        self.btn_sort_freq.setVisible(show_dict)
         self.dict_panel.set_sort(dict_sort)
         self.dict_panel.set_filter(show_k, show_u, defined_only)
 
