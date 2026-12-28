@@ -191,8 +191,8 @@ class MainWindow(QWidget):
         right_layout.addWidget(self.stats_panel, 0)
 
         self.splitter.addWidget(self._right_col)
-        self.splitter.setStretchFactor(0, 3)
-        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
         self.splitter.setSizes([680, 340])
         root.addWidget(self.splitter, 1)
 
