@@ -152,13 +152,6 @@ class MainWindow(QWidget):
         self.btn_dict.toggled.connect(self._on_show_dict)
         bar.addWidget(self.btn_dict)
 
-        self.btn_stats = QPushButton("Stats")
-        self.btn_stats.setCheckable(True)
-        self.btn_stats.setChecked(False)
-        self.btn_stats.setToolTip("Show vocabulary and sighting coverage statistics")
-        self.btn_stats.toggled.connect(self._on_show_stats)
-        bar.addWidget(self.btn_stats)
-
         root.addLayout(bar)
 
         # -- Precision targeting controls (X, Y, W, H + 15px D-pad) ----------
@@ -181,7 +174,6 @@ class MainWindow(QWidget):
         self.dict_panel.known_toggled.connect(self._on_dict_known_toggled)
 
         self.stats_panel = self._build_stats_panel()
-        self.stats_panel.setVisible(False)
 
         self._right_col = QWidget()
         right_layout = QVBoxLayout(self._right_col)
@@ -357,18 +349,13 @@ class MainWindow(QWidget):
 
     def _on_show_dict(self, on: bool) -> None:
         self.dict_panel.setVisible(on)
-        self._right_col.setVisible(on or self.btn_stats.isChecked())
+        self._right_col.setVisible(on)
         self.btn_known.setVisible(on)
         self.btn_unknown.setVisible(on)
         self.btn_defined.setVisible(on)
         self.btn_sort_alpha.setVisible(on)
         self.btn_sort_freq.setVisible(on)
         self._save_ui_pref("show_dict", on)
-
-    def _on_show_stats(self, on: bool) -> None:
-        self.stats_panel.setVisible(on)
-        self._right_col.setVisible(on or self.btn_dict.isChecked())
-        self._save_ui_pref("show_stats", on)
 
     def _on_sort(self, _on: bool = False) -> None:
         mode = "freq" if self.btn_sort_freq.isChecked() else "alpha"
@@ -495,7 +482,6 @@ class MainWindow(QWidget):
         show_u = True
         defined_only = True
         show_dict = True
-        show_stats = False
         show_area = False
         show_diag = False
         interlinear = False
@@ -514,8 +500,6 @@ class MainWindow(QWidget):
                     show_u = data["show_unknown"]
                 if isinstance(data.get("show_dict"), bool):
                     show_dict = data["show_dict"]
-                if isinstance(data.get("show_stats"), bool):
-                    show_stats = data["show_stats"]
                 if isinstance(data.get("show_area"), bool):
                     show_area = data["show_area"]
                 if isinstance(data.get("show_diag"), bool):
@@ -530,7 +514,6 @@ class MainWindow(QWidget):
             (self.btn_unknown, show_u),
             (self.btn_defined, defined_only),
             (self.btn_dict, show_dict),
-            (self.btn_stats, show_stats),
             (self.btn_area, show_area),
             (self.btn_interlinear, interlinear),
             (self.btn_diag, show_diag),
@@ -548,8 +531,7 @@ class MainWindow(QWidget):
         self.controls.setVisible(show_area)
         self.tint.setVisible(show_area)
         self.dict_panel.setVisible(show_dict)
-        self.stats_panel.setVisible(show_stats)
-        self._right_col.setVisible(show_dict or show_stats)
+        self._right_col.setVisible(show_dict)
         self.btn_known.setVisible(show_dict)
         self.btn_unknown.setVisible(show_dict)
         self.btn_defined.setVisible(show_dict)
