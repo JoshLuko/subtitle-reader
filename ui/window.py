@@ -10,14 +10,16 @@ from __future__ import annotations
 import json
 import os
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, QRect, QSize, Qt
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QShortcut,
+    QSizePolicy,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -429,14 +431,13 @@ class MainWindow(QWidget):
     def _build_stats_panel(self) -> QWidget:
         panel = QWidget(self)
         panel.setObjectName("StatsPanel")
+        panel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         panel.setStyleSheet(
             "#StatsPanel { background:#0d1015; border:1px solid #222b36; border-radius:6px; }"
             "#StatsPanel QLabel { background:#141a22; border:1px solid #242e3b; border-radius:4px;"
             " padding:3px 8px; font-size:11px; color:#9aa6b8; }"
         )
-        row = QHBoxLayout(panel)
-        row.setContentsMargins(8, 6, 8, 6)
-        row.setSpacing(6)
+        flow = _FlowLayout(panel, margin=8, spacing=6)
 
         self._lbl_stat_total = QLabel("0 Total Words")
         self._lbl_stat_total.setStyleSheet(
@@ -456,13 +457,13 @@ class MainWindow(QWidget):
             "color:#b794f4; font-weight:600; background:#191426; border:1px solid #35294d;"
         )
 
-        row.addWidget(self._lbl_stat_total)
-        row.addStretch(1)
-        row.addWidget(self._lbl_stat_split)
-        row.addStretch(1)
-        row.addWidget(self._lbl_stat_coverage)
-        row.addStretch(1)
-        row.addWidget(self._lbl_stat_core)
+        for lbl in (
+            self._lbl_stat_total,
+            self._lbl_stat_split,
+            self._lbl_stat_coverage,
+            self._lbl_stat_core,
+        ):
+            flow.addWidget(lbl)
         return panel
 
     def _update_counts(self) -> None:
@@ -578,3 +579,65 @@ class MainWindow(QWidget):
         self.worker.wait()
         self.dictionary.close()
         super().closeEvent(event)
+
+
+class _FlowLayout(QLayout):
+    """Wrapping horizontal layout that never forces parent minimum width."""
+
+    def __init__(self, parent: QWidget | None = None, margin: int = 8, spacing: int = 6) -> None:
+        super().__init__(parent)
+        self.setContentsMargins(margin, 6, margin, 6)
+        self._spacing = spacing
+        self._items: list = []
+
+    def addItem(self, item) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int):
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientations(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        m = self.contentsMargins()
+        return QSize(m.left() + m.right(), m.top() + m.bottom() + 26)
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        for item in self._items:
+            sz = item.sizeHint()
+            next_x = x + sz.width() + self._spacing
+            if next_x - self._spacing > eff.right() and line_h > 0:
+                x = eff.x()
+                y += line_h + self._spacing
+                next_x = x + sz.width() + self._spacing
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), sz))
+            x = next_x
+            line_h = max(line_h, sz.height())
+        return (y + line_h - rect.y()) + m.bottom()
