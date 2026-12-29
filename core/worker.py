@@ -232,7 +232,6 @@ class PipelineWorker(QThread):
             if self.lang == "zh"
             else None
         )
-        self.static_filter = StaticFilter(is_real_subtitle=real_sub_fn)
         self.profile = SubtitleProfile(is_real_subtitle=real_sub_fn)
         self.stream = SubtitleStream(self.dictionary.glossary, lang=self.lang)
 
@@ -251,7 +250,6 @@ class PipelineWorker(QThread):
             self.engine.reset_cache()
             self._reset_settle()
             self._last_fed_key = ""
-            self.static_filter.reset()
             self.profile.reset()
 
     def set_manual_rect(self, rect: Rect) -> Rect:
@@ -374,10 +372,8 @@ class PipelineWorker(QThread):
         for b in boxes:
             b.reject_reason = ""
 
-        # 1. Text-identity static watermark filter (never blinds screen coordinates/pixels)
-        kept = self.static_filter.filter(boxes, crop_rect.x, crop_rect.y, now)
-        # 2. Caption-style gate (stroke + text colour) & glyph-baseline tilt (drops graphics, rotated text)
-        kept = self.profile.filter(kept)
+        # 1. Caption-style gate (stroke + text colour) & glyph-baseline tilt (drops graphics, rotated text)
+        kept = self.profile.filter(boxes)
 
         # Group into top-to-bottom, left-to-right subtitle rows
         rows, _ = self._group_rows(kept, target_fn=has_cjk if self.lang == "zh" else has_cyrillic)
