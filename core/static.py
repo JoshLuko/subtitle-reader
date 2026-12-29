@@ -145,9 +145,10 @@ class SubtitleProfile:
     MAX_TILT_DEG = 3.5        # Max rotation for multi-char boxes (rejects shirts/polar plots)
     POLARITY_MARGIN = 0.05    # consistency-score gap needed to override the minority rule
     # (tolerance when gate opens, tolerance once converged)
-    STROKE_TOL = (0.70, 0.40)     # relative to learned stroke width
+    STROKE_TOL = (0.70, 0.45)     # relative to learned stroke width
     TEXT_TOL = (120.0, 70.0)      # BGR distance from learned text colour
     MAX_EMPHASIS_SCALE = 1.5      # enlarged captions: stroke may grow with height, up to this factor
+    MAX_HEIGHT_RATIO = 1.65       # reject gross height outliers (e.g. 2x tall signs/titles)
 
     def __init__(self, is_real_subtitle=None):
         self._is_real_subtitle = is_real_subtitle or _looks_like_real_subtitle
@@ -388,9 +389,33 @@ class SubtitleProfile:
             return flat
         self.last_style_report = self._style_report(flat, g)
         passed: list[OcrBox] = []
+        rejected: list[OcrBox] = []
         for b in flat:
-            if self._check(b, g) != "fail":
+            if g.get("h") and b.effective_h > g["h"] * self.MAX_HEIGHT_RATIO:
+                b.reject_reason = (
+                    f"style: height {b.effective_h:.0f}px > {self.MAX_HEIGHT_RATIO:.2f}x learned {g['h']:.0f}px"
+                )
+                rejected.append(b)
+            elif self._check(b, g) != "fail":
                 passed.append(b)
             else:
                 b.reject_reason = "style: " + self._style_failures(b, g)
+                rejected.append(b)
+
+        # 4. Row-coherence rescue: if a box on the same horizontal row passed,
+        # rescue colour-matched, same-height boxes (e.g. split 1-2 char boxes with noisy stroke).
+        if passed and rejected:
+            for b in rejected:
+                m = self._keyed(b, g)
+                if m is None or _color_dist(m[1], g["text"]) > g["text_tol"]:
+                    continue
+                b_cy = 0.5 * (b.y0 + b.y1)
+                same_row = any(
+                    abs(b_cy - 0.5 * (p.y0 + p.y1)) <= 0.5 * max(b.effective_h, p.effective_h)
+                    and 0.75 <= (b.effective_h / max(p.effective_h, 1.0)) <= 1.35
+                    for p in passed
+                )
+                if same_row:
+                    b.reject_reason = ""
+                    passed.append(b)
         return passed
