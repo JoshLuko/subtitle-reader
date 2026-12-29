@@ -94,121 +94,16 @@ def _looks_like_real_subtitle(text: str) -> bool:
     return known >= 3
 
 
-class StaticFilter:
-    """Pure text-identity suppressor for persistent non-subtitle watermarks/badges."""
-
-    def __init__(self, is_real_subtitle=None):
-        self._tracks: list[_Track] = []
-        self._locked_keys: list[_LockedKey] = []
-        self._is_real_subtitle = is_real_subtitle or _looks_like_real_subtitle
-
-    def reset(self) -> None:
-        self._tracks.clear()
-        self._locked_keys.clear()
-
-    @staticmethod
-    def _keys_match(a: str, b: str) -> bool:
-        if not a or not b:
-            return False
-        if a == b:
-            return True
-        if min(len(a), len(b)) >= 5:
-            cap = max(1, int(0.20 * max(len(a), len(b))))
-            return edit_distance(a, b, cap) <= cap
+def keys_match(a: str, b: str) -> bool:
+    """Return True if two normalized subtitle keys match (exact or <=20% edit distance for >=5 chars)."""
+    if not a or not b:
         return False
-
-    def filter(
-        self, boxes: list[OcrBox], offset_x: int, offset_y: int, now: float
-    ) -> list[OcrBox]:
-        """Suppress persistent static strings without ever locking screen regions."""
-        kept: list[OcrBox] = []
-        used: set[int] = set()
-
-        for box in boxes:
-            sx0, sy0 = box.x0 + offset_x, box.y0 + offset_y
-            sx1, sy1 = box.x1 + offset_x, box.y1 + offset_y
-            fk = fold_twins(line_key(box.text))
-
-            # Never track or suppress multi-word target-language subtitles
-            if self._is_real_subtitle(box.text):
-                kept.append(box)
-                continue
-
-            # Suppress ONLY if the recognized text itself matches a confirmed static string
-            lk = next((k for k in self._locked_keys if self._keys_match(fk, k.key)), None)
-            if lk is not None:
-                lk.last_seen = now
-                box.reject_reason = "static on-screen text (matches a locked persistent string)"
-                continue
-
-            matched_idx = None
-            for i, tr in enumerate(self._tracks):
-                if i in used:
-                    continue
-                if (
-                    abs(tr.x0 - sx0) > STATIC_PX
-                    or abs(tr.y0 - sy0) > STATIC_PX
-                    or abs(tr.x1 - sx1) > STATIC_PX
-                    or abs(tr.y1 - sy1) > STATIC_PX
-                ):
-                    continue
-                cap = max(1, int(STATIC_SIMILAR * max(len(tr.key), len(fk))))
-                if fk and tr.key and (fk == tr.key or edit_distance(fk, tr.key, cap) <= cap):
-                    matched_idx = i
-                    break
-
-            if matched_idx is None:
-                if fk:
-                    self._tracks.append(_Track(sx0, sy0, sx1, sy1, fk, now, now))
-                    used.add(len(self._tracks) - 1)
-                kept.append(box)
-                continue
-
-            used.add(matched_idx)
-            tr = self._tracks[matched_idx]
-            tr.x0, tr.y0, tr.x1, tr.y1 = sx0, sy0, sx1, sy1
-            tr.key = fk
-            tr.last_seen = now
-            if (now - tr.first_seen) >= STATIC_S:
-                self._locked_keys.append(_LockedKey(fk, now))
-                box.reject_reason = (
-                    f"static on-screen text (same text in the same spot for {STATIC_S:.0f} s+)"
-                )
-            else:
-                kept.append(box)
-
-        # Drop any track overwritten at the same location by different text
-        screen_boxes = [
-            (
-                b.x0 + offset_x,
-                b.y0 + offset_y,
-                b.x1 + offset_x,
-                b.y1 + offset_y,
-                fold_twins(line_key(b.text)),
-            )
-            for b in boxes
-        ]
-
-        def _overwritten(tr: _Track) -> bool:
-            tr_area = max(1.0, (tr.x1 - tr.x0) * (tr.y1 - tr.y0))
-            for bx0, by0, bx1, by1, bfk in screen_boxes:
-                iw = min(bx1, tr.x1) - max(bx0, tr.x0)
-                ih = min(by1, tr.y1) - max(by0, tr.y0)
-                if iw <= 0 or ih <= 0:
-                    continue
-                if (iw * ih) / tr_area >= 0.35 and bfk and not self._keys_match(tr.key, bfk):
-                    return True
-            return False
-
-        self._tracks = [
-            tr
-            for i, tr in enumerate(self._tracks)
-            if i in used or ((now - tr.last_seen) <= TRACK_GRACE_S and not _overwritten(tr))
-        ]
-        self._locked_keys = [
-            lk for lk in self._locked_keys if (now - lk.last_seen) <= LOCK_RELEASE_S
-        ]
-        return kept
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 5:
+        cap = max(1, int(0.20 * max(len(a), len(b))))
+        return edit_distance(a, b, cap) <= cap
+    return False
 
 
 def _color_dist(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
@@ -440,7 +335,7 @@ class SubtitleProfile:
         return sum(1 for c in text if not c.isspace())
 
     def _seen_recently(self, key: str) -> bool:
-        return any(StaticFilter._keys_match(key, k) for k in self._recent_keys)
+        return any(keys_match(key, k) for k in self._recent_keys)
 
     def filter(self, boxes: list[OcrBox]) -> list[OcrBox]:
         self.last_style_report = []

@@ -26,7 +26,7 @@ from core.rules import (  # noqa: E402
     known_word_ratio,
     stitch_wrapped_hyphens,
 )
-from core.static import OcrBox, StaticFilter, SubtitleProfile  # noqa: E402
+from core.static import OcrBox, SubtitleProfile  # noqa: E402
 from core.stream import SubtitleStream  # noqa: E402
 
 
@@ -244,32 +244,6 @@ def test_change_gate_and_static():
     h_short = _measure_ink_height(canvas, 50, 20, 140, 98, fallback_h=78.0)
     h_long = _measure_ink_height(canvas, 195, 37, 770, 83, fallback_h=46.0)
     assert abs(h_short - 36.0) <= 2.0 and abs(h_long - 36.0) <= 2.0, f"ink_h mismatch: {h_short} vs {h_long}"
-
-    # Pure text-identity StaticFilter: zero spatial no-look zones!
-    sf = StaticFilter()
-    logo = OcrBox(10, 10, 120, 40, "CHANNEL1", 0.92)
-    assert len(sf.filter([logo], 0, 0, now=0.0)) == 1
-    assert len(sf.filter([logo], 0, 0, now=10.5)) == 0
-    # Even a low-score 1-word subtitle on the EXACT SAME PIXELS passes immediately on frame 1!
-    short_sub = OcrBox(12, 12, 65, 38, "Да", 0.50)
-    assert len(sf.filter([short_sub], 0, 0, now=10.6)) == 1, "Static lock interfered with new subtitle!"
-    # While the static logo string itself stays suppressed
-    assert len(sf.filter([logo], 0, 0, now=10.7)) == 0
-
-    # Paused multi-word & 2-word Russian subtitles stay >12s without ever locking!
-    paused = OcrBox(100, 20, 600, 60, "Это настоящий русский текст на экране", 0.95)
-    sf.filter([paused], 0, 0, now=12.0)
-    assert len(sf.filter([paused], 0, 0, now=25.0)) == 1
-    two_w = OcrBox(100, 20, 420, 60, "ГОВОРИТ ПО-ИСПАНСКИ", 0.97)
-    sf.filter([two_w], 0, 0, now=26.0)
-    assert len(sf.filter([two_w], 0, 0, now=40.0)) == 1
-
-    # Recurring non-subtitle text overwritten by different text in between resets its track!
-    tag = OcrBox(100, 20, 300, 60, "XYZTAG", 0.95)
-    other = OcrBox(100, 20, 300, 60, "ДРУГОЙ", 0.95)
-    sf.filter([tag], 0, 0, now=50.0)
-    sf.filter([other], 0, 0, now=54.0)
-    assert len(sf.filter([tag], 0, 0, now=61.0)) == 1, "Track survived intervening different text!"
 
     # Progressive-convergence glyph-style SubtitleProfile (stroke width + text colour + tilt):
     import cv2

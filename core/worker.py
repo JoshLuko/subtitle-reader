@@ -31,7 +31,7 @@ from .rules import (
     known_word_ratio,
     stitch_wrapped_hyphens,
 )
-from .static import OcrBox, StaticFilter, SubtitleProfile
+from .static import OcrBox, SubtitleProfile, keys_match
 from .stream import SubtitleStream
 from .zh.rules import (
     clean_zh_line,
@@ -512,7 +512,7 @@ class PipelineWorker(QThread):
         was_retry = self._retry_pending
         self._reset_settle()
         fed_key = fold_twins(line_key(text))
-        if was_retry and StaticFilter._keys_match(fed_key, self._last_fed_key):
+        if was_retry and keys_match(fed_key, self._last_fed_key):
             # The re-read found the line already in the transcript (the empty read was a
             # passing overlay/seek frame): don't add it again.
             self._emit_diag(
